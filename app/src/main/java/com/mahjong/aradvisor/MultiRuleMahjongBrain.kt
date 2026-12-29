@@ -46,7 +46,7 @@ class MultiRuleMahjongBrain private constructor(
     private val hWork = FloatArray(NUM_TILES * dS)
     private val hNext = FloatArray(NUM_TILES * dS)
 
-    // 预分配推理工作缓冲区，避免 10 FPS 实时分析产生 GC 抖动
+    // 预分配推理工作缓冲区，避免实时帧分析产生 GC 抖动
     private val sGlob = FloatArray(dG)
     private val zG = FloatArray(hG)
     private val gOut = FloatArray(oG)
@@ -61,6 +61,16 @@ class MultiRuleMahjongBrain private constructor(
     var currentMode: Int = 0
         private set
 
+    data class CandidateItem(
+        val tileIdx: Int,
+        val tileName: String,
+        val tileShort: String,
+        val discardLogit: Float,
+        val keepScore: Float,
+        val remaining: Int,
+        val seen: Int,
+    )
+
     data class AdviceResult(
         val recommendedTile: Int,
         val tileName: String,
@@ -70,6 +80,7 @@ class MultiRuleMahjongBrain private constructor(
         val modeIndex: Int,
         val modeName: String,
         val keepScores: FloatArray,
+        val topCandidates: List<CandidateItem>,
         val inferenceMicros: Long,
     )
 
@@ -273,6 +284,10 @@ class MultiRuleMahjongBrain private constructor(
         }
 
         val elapsedMicros = (System.nanoTime() - t0) / 1000L
+
+        // UI 展示用：提取持牌 logits 前 3 名作为战术对比卡片（不参与决策或覆盖 argmax 结果）
+        val top3 = buildTopCandidates(keepScores, remCounts)
+
         return AdviceResult(
             recommendedTile = bestIdx,
             tileName = TILE_NAMES[bestIdx],
@@ -282,9 +297,41 @@ class MultiRuleMahjongBrain private constructor(
             modeIndex = currentMode,
             modeName = modeNames.getOrElse(currentMode) { "模式$currentMode" },
             keepScores = keepScores,
+            topCandidates = top3,
             inferenceMicros = elapsedMicros,
         )
     }
+
+    private fun buildTopCandidates(keepScores: FloatArray, remCounts: IntArray): List<CandidateItem> {
+        var i1 = -1; var v1 = Float.NEGATIVE_INFINITY
+        var i2 = -1; var v2 = Float.NEGATIVE_INFINITY
+        var i3 = -1; var v3 = Float.NEGATIVE_INFINITY
+        for (i in 0 until NUM_TILES) {
+            if (hState[i * dS + CH_U1] <= 0.5f) continue
+            val v = logitsOut[i]
+            when {
+                v > v1 -> { i3 = i2; v3 = v2; i2 = i1; v2 = v1; i1 = i; v1 = v }
+                v > v2 -> { i3 = i2; v3 = v2; i2 = i; v2 = v }
+                v > v3 -> { i3 = i; v3 = v }
+            }
+        }
+        val list = ArrayList<CandidateItem>(3)
+        if (i1 >= 0) list.add(toCandidate(i1, v1, keepScores, remCounts))
+        if (i2 >= 0) list.add(toCandidate(i2, v2, keepScores, remCounts))
+        if (i3 >= 0) list.add(toCandidate(i3, v3, keepScores, remCounts))
+        return list
+    }
+
+    private fun toCandidate(idx: Int, logit: Float, keepScores: FloatArray, remCounts: IntArray): CandidateItem =
+        CandidateItem(
+            tileIdx = idx,
+            tileName = TILE_NAMES[idx],
+            tileShort = TILE_SHORT[idx],
+            discardLogit = logit,
+            keepScore = keepScores[idx],
+            remaining = remCounts[idx],
+            seen = hState[idx * dS + CH_SEEN].roundToInt().coerceIn(0, 4),
+        )
 
     companion object {
         const val ASSET_NAME = "mahjong_ar_4kb.json"
