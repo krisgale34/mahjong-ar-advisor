@@ -9,7 +9,7 @@ import androidx.camera.core.ImageProxy
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.MatOfDouble
+import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
@@ -19,20 +19,20 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.nio.ByteBuffer
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
 
 /**
- * 生产级双机物理视觉管线（v1.1.0 零分配池化优化版）：
- *  1. 全部 OpenCV Mat / 字节缓冲 / DCT 块均预分配复用，消除 10 FPS 下 native 内存与 GC 抖动。
- *  2. U/V 平面采用整块 JNI 拷贝 + 纯 JVM 索引交错；8×8 DCT 系数采用单次 bulk get(float[])。
- *  3. 屏幕四角检测在 0.25x 降采样（320×180）下运行，速度提升 ~18×；牌河采样智能隔帧降频。
- *  4. 支持 16:9 标准屏与 20:9 全面屏手牌槽位预设，输出 14 槽位对齐参考框。
- *  5. 内置 4 组腾讯欢乐麻将典型残局演示模式（无第二台手机也可一键体验 AR 框/雷达/TTS）。
- *  6. 支持 EMA 融合的“快速录入牌面皮肤”与恢复默认皮肤。
+ * 生产级双机物理视觉管线（v1.2.0 实拍识别彻底重构版）：
+ *  1. 彻底移除误报率极高的静态 YCrCb 肤色遮挡检测（不再把暖色麻将牌/木桌/金色罗盘误报为手指遮挡）；
+ *     改为轻量帧间运动瞬态防抖（140×36 缩略图，静止 100ms 自动恢复）。
+ *  2. 圆角 OLED 屏幕适配：基于亮屏掩码凸包极值投影提取四角，避免 approxPolyDP 失效；
+ *     近景特写无外边框时自动平滑贴合全画面 [0..camW, 0..camH]。
+ *  3. 动态手牌行 & 牌河自动分割：在 HSV 象牙白牌面掩码上自动聚合并切分黏连牌面，
+ *     不再死锁固定像素槽位，适配微信欢乐麻将小程序/不同机型比例与拍摄距离。
+ *  4. 接入抗偏色 34 张牌面真实分类器（MahjongTileClassifier），并输出每张已识别牌的
+ *     `DetectedSlotOverlay` 供屏幕实时回显与「点哪张校哪张」1 秒精确校准。
  */
 class ScreenARVisionPipeline(
     context: Context,
@@ -45,18 +45,26 @@ class ScreenARVisionPipeline(
         RATIO_20_9("20:9 全面屏", 154, 65, 3, 18),
     }
 
+    data class DetectedSlotOverlay(
+        val rectStd: RectF,
+        val tileIdx: Int,
+        val confidence: Float,
+        val descriptor: MahjongTileClassifier.TileDescriptor?,
+    )
+
     data class FramePacket(
         val advice: MultiRuleMahjongBrain.AdviceResult?,
         val recommendedSlot: Int,
         val slotRectStd: RectF?,
         val handSlotsStd: Array<RectF>,
+        val detectedSlots: List<DetectedSlotOverlay>,
         val cornerQuadCam: FloatArray,      // 8 floats: [TL, TR, BR, BL] in camera coords
         val invHomography: FloatArray,      // 9 floats: row-major 3×3 H_std_to_cam
         val camWidth: Int,
         val camHeight: Int,
         val isAutoLocked: Boolean,
         val isManualMode: Boolean,
-        val isOccluded: Boolean,
+        val isOccluded: Boolean,            // 仅在剧烈运动瞬态时为 true（100ms 自恢复）
         val fps: Float,
         val processTimeMs: Float,
         val handSlotCount: Int,
@@ -67,37 +75,16 @@ class ScreenARVisionPipeline(
         val statusMessage: String,
     )
 
-    private data class TileTemplate(
-        var pHash: Long,
-        var redRatio: Float,
-        var greenRatio: Float,
-        var blueRatio: Float,
-        var darkRatio: Float,
-        var hueCos: Float,
-        var hueSin: Float,
-        var isUserCalibrated: Boolean = false,
-    )
-
-    private data class TileFeature(
-        val pHash: Long,
-        val redRatio: Float,
-        val greenRatio: Float,
-        val blueRatio: Float,
-        val darkRatio: Float,
-        val hueCos: Float,
-        val hueSin: Float,
-    )
-
     private data class DemoScenario(
         val label: String,
         val mode: Int,
-        val slots: IntArray,     // 14 张手牌槽位牌面索引
-        val riverDelta: IntArray, // 34 维初始牌河增量
+        val slots: IntArray,
+        val riverDelta: IntArray,
     )
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val templates = Array(NUM_TILES) { idx -> buildDefaultTemplate(idx) }
+    private val classifier = MahjongTileClassifier(prefs)
 
     // 四角与模式控制
     @Volatile
@@ -105,15 +92,15 @@ class ScreenARVisionPipeline(
     @Volatile
     private var aspectPreset: AspectPreset = AspectPreset.RATIO_16_9
     @Volatile
-    private var demoScenarioIdx: Int = -1 // -1 = 关闭演示模式
+    private var demoScenarioIdx: Int = -1
     private var demoInitializedIdx: Int = -2
     private var demoLastEvalMode: Int = -1
 
     private val manualCornersNorm = floatArrayOf(
-        0.08f, 0.08f,
-        0.92f, 0.08f,
-        0.92f, 0.92f,
-        0.08f, 0.92f,
+        0.02f, 0.02f,
+        0.98f, 0.02f,
+        0.98f, 0.98f,
+        0.02f, 0.98f,
     )
     private var smoothedCornersCam: FloatArray? = null
     private val cornersScratch = FloatArray(8)
@@ -127,8 +114,8 @@ class ScreenARVisionPipeline(
     private var emaProcMs: Float = 0f
     private var frameTick: Long = 0L
 
-    // 防抖与记牌追踪
-    private var prevHandMeanLuma: Double = -1.0
+    // 运动防抖 & 记牌状态
+    private var hasPrevMotion: Boolean = false
     private var pendingHandHist: IntArray? = null
     private var pendingConsistencyCount: Int = 0
     private var committedHandHist: IntArray? = null
@@ -140,29 +127,28 @@ class ScreenARVisionPipeline(
     private var lastAdvice: MultiRuleMahjongBrain.AdviceResult? = null
     private var lastSlotIdx: Int = -1
     private var lastSlotRect: RectF? = null
+    private var lastDetectedSlots: List<DetectedSlotOverlay> = emptyList()
 
-    // 皮肤校准挂起标志
-    @Volatile
-    private var pendingCalibration: Boolean = false
-    private var calibrationNextTileIdx: Int = 0
-
-    // 屏幕槽位几何（随 AspectPreset 动态重建）
+    // 预设 14 槽位（仅作动态分割失败时的回退与手动微调青色引导线框）
     @Volatile
     private var handSlotRectsStd: Array<Rect> = buildTencentHandSlots(AspectPreset.RATIO_16_9)
     @Volatile
     private var handSlotsStdF: Array<RectF> = handSlotRectsStd.map { rectToRectF(it) }.toTypedArray()
-    private val riverGridRectsStd: List<Rect> = buildTencentRiverGrid()
-    private val handRoiStd = Rect(70, 560, 1140, 145)
-    private val riverRoiStd = Rect(310, 175, 660, 345)
 
-    // 复用 OpenCV 算子与池化 Mat 缓冲区
-    private val clahe = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
+    // 复用 OpenCV 算子与池化 Mat
+    private val clahe = Imgproc.createCLAHE(1.8, Size(8.0, 8.0))
     private val gaussianKernel = Size(3.0, 3.0)
     private val blur5Kernel = Size(5.0, 5.0)
-    private val morphKernel5 = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+    private val morphKernel7 = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(7.0, 7.0))
+    private val morphHandClose = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(7.0, 11.0))
+    private val morphOpen3 = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+    private val morphRiverClose = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 7.0))
     private val smallQuadSize = Size(QUAD_DETECT_W.toDouble(), QUAD_DETECT_H.toDouble())
+    private val handSegSmallSize = Size(HAND_SEG_W.toDouble(), HAND_SEG_H.toDouble())
     private val stdSize = Size(STD_WIDTH.toDouble(), STD_HEIGHT.toDouble())
-    private val dctSize32 = Size(32.0, 32.0)
+    private val motionThumbSize = Size(MOTION_W.toDouble(), MOTION_H.toDouble())
+    private val descSize = Size(MahjongTileClassifier.DESC_W.toDouble(), MahjongTileClassifier.DESC_H.toDouble())
+    private val motionRoiStd = Rect(80, 420, 1120, 285)
 
     private val yuvMat = Mat()
     private val bgrRaw = Mat()
@@ -176,35 +162,23 @@ class ScreenARVisionPipeline(
     private val quadSmallBgr = Mat()
     private val quadGray = Mat()
     private val quadBlur = Mat()
-    private val quadEdges = Mat()
     private val quadBright = Mat()
-    private val quadCombined = Mat()
     private val quadHierarchy = Mat()
     private val quadContours = ArrayList<MatOfPoint>()
-    private val approxPts = MatOfPoint2f()
-    private val contourPts2f = MatOfPoint2f()
-    private val approxInt = MatOfPoint()
+    private val hullIndices = MatOfInt()
 
-    private val handYcc = Mat()
-    private val riverYcc = Mat()
-    private val handSkinMask = Mat()
-    private val riverSkinMask = Mat()
-    private val handGray = Mat()
+    private val motionGray = Mat()
+    private val currMotionThumb = Mat()
+    private val prevMotionThumb = Mat()
+    private val diffMotionThumb = Mat()
 
-    private val tileGray = Mat()
-    private val tileResized32 = Mat()
-    private val tileDctIn = Mat()
-    private val tileDctOut = Mat()
-    private val tileDct8x8 = Mat(8, 8, CvType.CV_32F)
-    private val tileHsv = Mat()
-    private val maskRed1 = Mat()
-    private val maskRed2 = Mat()
-    private val maskRed = Mat()
-    private val maskGreen = Mat()
-    private val maskBlue = Mat()
-    private val maskDark = Mat()
-    private val meanMat = MatOfDouble()
-    private val stdMat = MatOfDouble()
+    private val handSegSmallMat = Mat(HAND_SEG_H, HAND_SEG_W, CvType.CV_8UC3)
+    private val handSegSmallRgb = ByteArray(HAND_SEG_W * HAND_SEG_H * 3)
+    private val riverHsv = Mat()
+    private val riverMask = Mat()
+    private val riverHierarchy = Mat()
+    private val riverContours = ArrayList<MatOfPoint>()
+    private val tileResized = Mat(MahjongTileClassifier.DESC_H, MahjongTileClassifier.DESC_W, CvType.CV_8UC3)
 
     private val srcPts = MatOfPoint2f()
     private val dstPts = MatOfPoint2f(
@@ -221,17 +195,12 @@ class ScreenARVisionPipeline(
     private var yRowTmp = ByteArray(0)
     private var uScratch = ByteArray(0)
     private var vScratch = ByteArray(0)
-    private val dctBlock64 = FloatArray(64)
-    private val acScratch63 = FloatArray(63)
+    private val rgbScratch24x32 = ByteArray(MahjongTileClassifier.DESC_W * MahjongTileClassifier.DESC_H * 3)
     private val zeroRiver = IntArray(NUM_TILES)
     private val demoScenarios = buildDemoScenarios()
 
     @Volatile
     private var released = false
-
-    init {
-        loadTemplatesFromPrefs()
-    }
 
     @Synchronized
     fun setManualMode(enabled: Boolean) {
@@ -242,10 +211,10 @@ class ScreenARVisionPipeline(
 
     @Synchronized
     fun resetCornersToDefault() {
-        manualCornersNorm[0] = 0.08f; manualCornersNorm[1] = 0.08f
-        manualCornersNorm[2] = 0.92f; manualCornersNorm[3] = 0.08f
-        manualCornersNorm[4] = 0.92f; manualCornersNorm[5] = 0.92f
-        manualCornersNorm[6] = 0.08f; manualCornersNorm[7] = 0.92f
+        manualCornersNorm[0] = 0.02f; manualCornersNorm[1] = 0.02f
+        manualCornersNorm[2] = 0.98f; manualCornersNorm[3] = 0.02f
+        manualCornersNorm[4] = 0.98f; manualCornersNorm[5] = 0.98f
+        manualCornersNorm[6] = 0.02f; manualCornersNorm[7] = 0.98f
         smoothedCornersCam = null
     }
 
@@ -253,8 +222,8 @@ class ScreenARVisionPipeline(
     fun updateManualCorner(cornerIndex: Int, normX: Float, normY: Float) {
         if (cornerIndex !in 0..3) return
         manualMode = true
-        manualCornersNorm[cornerIndex * 2] = normX.coerceIn(0.02f, 0.98f)
-        manualCornersNorm[cornerIndex * 2 + 1] = normY.coerceIn(0.02f, 0.98f)
+        manualCornersNorm[cornerIndex * 2] = normX.coerceIn(0.01f, 0.99f)
+        manualCornersNorm[cornerIndex * 2 + 1] = normY.coerceIn(0.01f, 0.99f)
     }
 
     @Synchronized
@@ -268,13 +237,12 @@ class ScreenARVisionPipeline(
         handSlotsStdF = handSlotRectsStd.map { rectToRectF(it) }.toTypedArray()
         pendingHandHist = null
         pendingConsistencyCount = 0
-        if (lastSlotIdx in 0 until HAND_SLOTS) {
+        if (lastSlotIdx in handSlotsStdF.indices && demoScenarioIdx >= 0) {
             lastSlotRect = handSlotsStdF[lastSlotIdx]
         }
         return aspectPreset
     }
 
-    /** 一键循环切换内置演示残局（返回当前演示名称；null 表示已退回实拍模式）。 */
     @Synchronized
     fun cycleDemoScenario(): String? {
         demoScenarioIdx = if (demoScenarioIdx + 1 >= demoScenarios.size) -1 else demoScenarioIdx + 1
@@ -293,14 +261,18 @@ class ScreenARVisionPipeline(
         brain.resetGame()
         brain.switchRule(sc.mode)
         obsHandScratch.fill(0)
+        val overlays = ArrayList<DetectedSlotOverlay>(HAND_SLOTS)
         for (s in 0 until HAND_SLOTS) {
-            slotTilesScratch[s] = sc.slots[s]
-            obsHandScratch[sc.slots[s]]++
+            val tile = sc.slots[s]
+            slotTilesScratch[s] = tile
+            obsHandScratch[tile]++
+            overlays.add(DetectedSlotOverlay(handSlotsStdF[s], tile, 0.99f, null))
         }
+        lastDetectedSlots = overlays
         committedHandHist = obsHandScratch.copyOf()
         val advice = brain.inferStep(obsHandScratch, sc.riverDelta)
         lastAdvice = advice
-        val slot = findBestSlotForTile(slotTilesScratch, advice.recommendedTile)
+        val slot = findBestSlotForTile(slotTilesScratch, advice.recommendedTile, HAND_SLOTS)
         lastSlotIdx = slot
         lastSlotRect = if (slot >= 0) handSlotsStdF[slot] else null
         demoInitializedIdx = demoScenarioIdx
@@ -313,28 +285,32 @@ class ScreenARVisionPipeline(
         committedHandHist = null
         pendingHandHist = null
         pendingConsistencyCount = 0
-        prevHandMeanLuma = -1.0
+        hasPrevMotion = false
         lastAdvice = null
         lastSlotIdx = -1
         lastSlotRect = null
+        lastDetectedSlots = emptyList()
     }
 
-    fun triggerSkinCalibration() {
-        pendingCalibration = true
+    /** 点击画面任意一张已识别牌面后，将其实测特征绑定给指定真实牌面并持久化。 */
+    @Synchronized
+    fun bindTileSkinFromTap(overlay: DetectedSlotOverlay, trueTileIdx: Int): Boolean {
+        val desc = overlay.descriptor ?: return false
+        classifier.bindUserTemplate(trueTileIdx, desc)
+        pendingHandHist = null
+        pendingConsistencyCount = 0
+        committedHandHist = null
+        return true
     }
 
     @Synchronized
     fun resetSkinTemplates() {
-        val editor = prefs.edit()
-        for (i in 0 until NUM_TILES) {
-            templates[i] = buildDefaultTemplate(i)
-            editor.remove("tpl_$i")
-        }
-        editor.apply()
-        calibrationNextTileIdx = 0
+        classifier.resetUserTemplates()
+        pendingHandHist = null
+        pendingConsistencyCount = 0
     }
 
-    fun calibratedTemplateCount(): Int = templates.count { it.isUserCalibrated }
+    fun calibratedTemplateCount(): Int = classifier.calibratedCount()
 
     @Synchronized
     fun reevaluateCurrentHand(): MultiRuleMahjongBrain.AdviceResult? {
@@ -343,10 +319,16 @@ class ScreenARVisionPipeline(
         lastAdvice = advice
         if (demoScenarioIdx >= 0) {
             val sc = demoScenarios[demoScenarioIdx]
-            val slot = findBestSlotForTile(sc.slots, advice.recommendedTile)
+            val slot = findBestSlotForTile(sc.slots, advice.recommendedTile, HAND_SLOTS)
             lastSlotIdx = slot
             lastSlotRect = if (slot >= 0) handSlotsStdF[slot] else null
             demoLastEvalMode = brain.currentMode
+        } else {
+            val count = min(lastDetectedSlots.size, HAND_SLOTS)
+            for (i in 0 until count) slotTilesScratch[i] = lastDetectedSlots[i].tileIdx
+            val slot = findBestSlotForTile(slotTilesScratch, advice.recommendedTile, count)
+            lastSlotIdx = slot
+            lastSlotRect = if (slot in 0 until count) lastDetectedSlots[slot].rectStd else null
         }
         return advice
     }
@@ -373,7 +355,7 @@ class ScreenARVisionPipeline(
             val camW = raw.cols()
             val camH = raw.rows()
 
-            // 1. 屏幕四角检测（0.25x 降采样）或手动锚点
+            // 1. 屏幕四角检测（圆角 OLED 凸包极值投影 + 近景全屏自动回退）
             val cornersCam = resolveScreenCorners(raw, camW, camH)
             updatePerspectiveMatrices(cornersCam)
 
@@ -392,6 +374,7 @@ class ScreenARVisionPipeline(
                         recommendedSlot = lastSlotIdx,
                         slotRectStd = lastSlotRect,
                         handSlotsStd = handSlotsStdF,
+                        detectedSlots = lastDetectedSlots,
                         cornerQuadCam = cornersCam.copyOf(),
                         invHomography = invHOut.copyOf(),
                         camWidth = camW,
@@ -406,58 +389,48 @@ class ScreenARVisionPipeline(
                         aspectPreset = aspectPreset,
                         isDemoMode = true,
                         demoLabel = sc.label,
-                        statusMessage = "演示模式 · ${sc.label}（可点击上方规则标签实时热切换）",
+                        statusMessage = "演示模式 · ${sc.label}",
                     ),
                 )
                 return
             }
 
-            // 2. 拉平为标准 1280×720 并执行高斯去摩尔纹 + LAB/CLAHE 抗反光
+            // 2. 透视拉平至 1280×720 并做轻度去摩尔纹与对比度均衡
             Imgproc.warpPerspective(raw, warpedMat, hCamToStd, stdSize, Imgproc.INTER_LINEAR)
             denoiseAndAntiGlare(warpedMat, cleanMat)
 
-            // 3. 手指遮挡与亮度突变检测
-            val isOccluded = detectFingerOcclusion(cleanMat)
-            var statusMsg = when {
-                isOccluded -> "手指遮挡 / 反光闪烁，已冻结记牌"
-                manualMode -> "手动四角微调 · 对齐青色手牌框后可切回自动"
-                lastAutoLockOk -> "自动锁定手机 A 屏幕 · 实时推演中"
-                else -> "未检测到亮屏矩形，可点击[微调]拖拽锚点"
-            }
-            var validSlots = 0
+            // 3. 轻量帧间运动瞬态防抖（替代静态肤色误报；静止 100ms 立即恢复）
+            val isMoving = detectMotionTransient(cleanMat)
+            var validSlots = lastDetectedSlots.size
+            var statusMsg: String
 
-            if (!isOccluded) {
-                if (pendingCalibration) {
-                    pendingCalibration = false
-                    val captured = captureSkinTemplates(cleanMat)
-                    statusMsg = "已快速录入 $captured 张牌面特征（累计 ${calibratedTemplateCount()}/34）"
+            if (!isMoving) {
+                // 4. 动态手牌行分割 + 回退固定槽位比对，取识别张数更多者
+                val (dynDetected, detectedRowTopY) = detectDynamicHandTiles(cleanMat)
+                val finalDetected = if (dynDetected.size >= 4) {
+                    dynDetected
+                } else {
+                    val fixedDetected = detectFixedHandSlots(cleanMat)
+                    if (fixedDetected.size > dynDetected.size) fixedDetected else dynDetected
                 }
 
-                // 4. 裁剪 14 个手牌槽位（bulk DCT + HSV）
+                lastDetectedSlots = finalDetected
+                validSlots = finalDetected.size
                 obsHandScratch.fill(0)
-                val rects = handSlotRectsStd
-                for (s in 0 until HAND_SLOTS) {
-                    slotTilesScratch[s] = -1
-                    val feat = extractTileFeature(cleanMat, rects[s]) ?: continue
-                    val tileIdx = matchTile(feat)
-                    if (tileIdx >= 0) {
-                        slotTilesScratch[s] = tileIdx
-                        obsHandScratch[tileIdx]++
-                        validSlots++
-                    }
+                for (i in finalDetected.indices) {
+                    val tile = finalDetected[i].tileIdx
+                    slotTilesScratch[i] = tile
+                    obsHandScratch[tile]++
                 }
 
-                // 5. 连续 2 帧手牌一致防抖 + 智能牌河隔帧扫描
+                // 5. 连续 2 帧手牌一致防抖 + 动态牌河隔帧扫描
                 if (validSlots >= 4) {
                     val pend = pendingHandHist
                     if (pend != null && pend.contentEquals(obsHandScratch)) {
                         pendingConsistencyCount++
                     } else {
-                        if (pend == null) {
-                            pendingHandHist = obsHandScratch.copyOf()
-                        } else {
-                            System.arraycopy(obsHandScratch, 0, pend, 0, NUM_TILES)
-                        }
+                        if (pend == null) pendingHandHist = obsHandScratch.copyOf()
+                        else System.arraycopy(obsHandScratch, 0, pend, 0, NUM_TILES)
                         pendingConsistencyCount = 1
                     }
 
@@ -467,7 +440,7 @@ class ScreenARVisionPipeline(
                         var deltaSum = 0
                         riverDeltaScratch.fill(0)
                         if (shouldScanRiver) {
-                            recognizeRiverHistogram(cleanMat, obsRiverScratch)
+                            detectDynamicRiverTiles(cleanMat, detectedRowTopY, obsRiverScratch)
                             for (i in 0 until NUM_TILES) {
                                 val d = (obsRiverScratch[i] - committedRiverHist[i]).coerceIn(0, 4)
                                 riverDeltaScratch[i] = d
@@ -477,23 +450,36 @@ class ScreenARVisionPipeline(
                         if (handChanged || deltaSum > 0) {
                             if (shouldScanRiver) {
                                 for (i in 0 until NUM_TILES) {
-                                    committedRiverHist[i] =
-                                        max(committedRiverHist[i], obsRiverScratch[i]).coerceAtMost(4)
+                                    committedRiverHist[i] = max(committedRiverHist[i], obsRiverScratch[i]).coerceAtMost(4)
                                 }
                             }
-                            if (committedHandHist == null) {
-                                committedHandHist = obsHandScratch.copyOf()
-                            } else {
-                                System.arraycopy(obsHandScratch, 0, committedHandHist!!, 0, NUM_TILES)
-                            }
+                            if (committedHandHist == null) committedHandHist = obsHandScratch.copyOf()
+                            else System.arraycopy(obsHandScratch, 0, committedHandHist!!, 0, NUM_TILES)
                             val advice = brain.inferStep(obsHandScratch, riverDeltaScratch)
                             lastAdvice = advice
-                            val chosenSlot = findBestSlotForTile(slotTilesScratch, advice.recommendedTile)
-                            lastSlotIdx = chosenSlot
-                            lastSlotRect = if (chosenSlot >= 0) handSlotsStdF[chosenSlot] else null
                         }
                     }
+
+                    // 每帧实时刷新推荐牌对应屏幕框，保证推荐框紧密跟随手牌
+                    val adv = lastAdvice
+                    if (adv != null) {
+                        val chosenSlot = findBestSlotForTile(slotTilesScratch, adv.recommendedTile, validSlots)
+                        lastSlotIdx = chosenSlot
+                        lastSlotRect = if (chosenSlot in 0 until validSlots) finalDetected[chosenSlot].rectStd else null
+                    }
+                } else {
+                    lastSlotIdx = -1
+                    lastSlotRect = null
                 }
+
+                statusMsg = when {
+                    validSlots >= 4 -> "已识别 $validSlots 张手牌（点击任意牌面标签可 1 秒校准）"
+                    manualMode -> "手动微调中 · 请拖拽四角框住手牌区域"
+                    lastAutoLockOk -> "已锁屏，正在搜寻象牙白麻将手牌行..."
+                    else -> "近景全画面扫描中 · 请将手机 A 手牌完整入镜"
+                }
+            } else {
+                statusMsg = "画面晃动 / 出牌动作中 · 防抖暂缓记牌"
             }
 
             val procMs = (System.nanoTime() - tStartNs) / 1_000_000f
@@ -505,13 +491,14 @@ class ScreenARVisionPipeline(
                     recommendedSlot = lastSlotIdx,
                     slotRectStd = lastSlotRect,
                     handSlotsStd = handSlotsStdF,
+                    detectedSlots = lastDetectedSlots,
                     cornerQuadCam = cornersCam.copyOf(),
                     invHomography = invHOut.copyOf(),
                     camWidth = camW,
                     camHeight = camH,
                     isAutoLocked = lastAutoLockOk,
                     isManualMode = manualMode,
-                    isOccluded = isOccluded,
+                    isOccluded = isMoving,
                     fps = emaFps,
                     processTimeMs = emaProcMs,
                     handSlotCount = validSlots,
@@ -527,7 +514,6 @@ class ScreenARVisionPipeline(
         }
     }
 
-    /** 释放全部池化 native OpenCV Mat，避免 Activity 销毁后内存泄漏。 */
     @Synchronized
     fun release() {
         if (released) return
@@ -536,13 +522,15 @@ class ScreenARVisionPipeline(
         labChannels.clear()
         for (c in quadContours) c.release()
         quadContours.clear()
+        for (c in riverContours) c.release()
+        riverContours.clear()
         listOf(
             yuvMat, bgrRaw, rotMat, warpedMat, blurredMat, labMat, cleanMat,
-            quadSmallBgr, quadGray, quadBlur, quadEdges, quadBright, quadCombined, quadHierarchy,
-            morphKernel5, handYcc, riverYcc, handSkinMask, riverSkinMask, handGray,
-            tileGray, tileResized32, tileDctIn, tileDctOut, tileDct8x8, tileHsv,
-            maskRed1, maskRed2, maskRed, maskGreen, maskBlue, maskDark,
-            meanMat, stdMat, srcPts, dstPts, hCamToStd, hStdToCam, approxPts, contourPts2f, approxInt,
+            quadSmallBgr, quadGray, quadBlur, quadBright, quadHierarchy, hullIndices,
+            morphKernel7, morphHandClose, morphOpen3, morphRiverClose,
+            motionGray, currMotionThumb, prevMotionThumb, diffMotionThumb,
+            handSegSmallMat, riverHsv, riverMask, riverHierarchy, tileResized,
+            srcPts, dstPts, hCamToStd, hStdToCam,
         ).forEach { it.release() }
     }
 
@@ -579,29 +567,34 @@ class ScreenARVisionPipeline(
             if (prev == null) {
                 smoothedCornersCam = detected.copyOf()
             } else {
-                val alpha = 0.35f
+                val alpha = 0.32f
                 for (i in 0 until 8) {
                     prev[i] = prev[i] * (1f - alpha) + detected[i] * alpha
                 }
             }
             val s = smoothedCornersCam!!
             for (i in 0 until 4) {
-                manualCornersNorm[i * 2] = (s[i * 2] / camW).coerceIn(0.01f, 0.99f)
-                manualCornersNorm[i * 2 + 1] = (s[i * 2 + 1] / camH).coerceIn(0.01f, 0.99f)
+                manualCornersNorm[i * 2] = (s[i * 2] / camW).coerceIn(0.0f, 1.0f)
+                manualCornersNorm[i * 2 + 1] = (s[i * 2 + 1] / camH).coerceIn(0.0f, 1.0f)
             }
             return s
         }
         lastAutoLockOk = false
         val fallback = smoothedCornersCam
         if (fallback != null) return fallback
-        for (i in 0 until 4) {
-            cornersScratch[i * 2] = manualCornersNorm[i * 2] * camW
-            cornersScratch[i * 2 + 1] = manualCornersNorm[i * 2 + 1] * camH
-        }
+        // 近景特写未见暗边框时，默认全画面铺满避免裁切两侧手牌
+        cornersScratch[0] = 0f; cornersScratch[1] = 0f
+        cornersScratch[2] = camW.toFloat(); cornersScratch[3] = 0f
+        cornersScratch[4] = camW.toFloat(); cornersScratch[5] = camH.toFloat()
+        cornersScratch[6] = 0f; cornersScratch[7] = camH.toFloat()
         return cornersScratch
     }
 
-    /** 0.25x 降采样（320×180）快速检测发光手机屏四边形，较全分辨率提速 ~18×。 */
+    /**
+     * 基于亮屏/黑边框双模式掩码 + 凸包极值投影提取手机 A 四角：
+     *  - 亮桌面/木桌（外边框均值 >= 58）：提取深色手机边框轮廓并剔除贴边背景，四角向质心微收 1.5%；
+     *  - 暗环境（外边框均值 < 58）：使用 Otsu 亮屏掩码（近景亮屏 > 72% 直接全画幅）。
+     */
     private fun detectPhoneScreenQuad(bgr: Mat, camW: Int, camH: Int): FloatArray? {
         for (c in quadContours) c.release()
         quadContours.clear()
@@ -609,297 +602,288 @@ class ScreenARVisionPipeline(
         Imgproc.resize(bgr, quadSmallBgr, smallQuadSize, 0.0, 0.0, Imgproc.INTER_AREA)
         Imgproc.cvtColor(quadSmallBgr, quadGray, Imgproc.COLOR_BGR2GRAY)
         Imgproc.GaussianBlur(quadGray, quadBlur, blur5Kernel, 0.0)
-        Imgproc.Canny(quadBlur, quadEdges, 48.0, 145.0)
-        Imgproc.threshold(quadBlur, quadBright, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
-        Core.bitwise_or(quadEdges, quadBright, quadCombined)
-        Imgproc.morphologyEx(quadCombined, quadCombined, Imgproc.MORPH_CLOSE, morphKernel5)
+
+        val totalPx = (QUAD_DETECT_W * QUAD_DETECT_H).toDouble()
+
+        // 统计外圈 4px 平均亮度以判断亮桌面/木桌 vs 暗环境
+        var borderSum = 0.0
+        var borderCnt = 0
+        for (x in 0 until QUAD_DETECT_W step 2) {
+            for (dy in 0 until 4) {
+                borderSum += quadBlur.get(dy, x)[0]
+                borderSum += quadBlur.get(QUAD_DETECT_H - 1 - dy, x)[0]
+                borderCnt += 2
+            }
+        }
+        for (y in 4 until QUAD_DETECT_H - 4 step 2) {
+            for (dx in 0 until 4) {
+                borderSum += quadBlur.get(y, dx)[0]
+                borderSum += quadBlur.get(y, QUAD_DETECT_W - 1 - dx)[0]
+                borderCnt += 2
+            }
+        }
+        val borderMeanLuma = if (borderCnt > 0) borderSum / borderCnt else 0.0
+        val brightDeskMode = borderMeanLuma >= 58.0
+
+        if (brightDeskMode) {
+            val bezelThresh = min(56.0, borderMeanLuma - 22.0)
+            Imgproc.threshold(quadBlur, quadBright, bezelThresh, 255.0, Imgproc.THRESH_BINARY_INV)
+            Imgproc.morphologyEx(quadBright, quadBright, Imgproc.MORPH_CLOSE, morphKernel7)
+        } else {
+            Imgproc.threshold(quadBlur, quadBright, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+            Imgproc.morphologyEx(quadBright, quadBright, Imgproc.MORPH_CLOSE, morphKernel7)
+            val brightRatio = Core.countNonZero(quadBright).toDouble() / totalPx
+            // 若亮屏占据画面 > 72%，多半为近景特写铺满镜头，直接返回全画幅避免切掉边牌
+            if (brightRatio > 0.72) {
+                cornersScratch[0] = 0f; cornersScratch[1] = 0f
+                cornersScratch[2] = camW.toFloat(); cornersScratch[3] = 0f
+                cornersScratch[4] = camW.toFloat(); cornersScratch[5] = camH.toFloat()
+                cornersScratch[6] = 0f; cornersScratch[7] = camH.toFloat()
+                return cornersScratch
+            }
+        }
+
         Imgproc.findContours(
-            quadCombined,
+            quadBright,
             quadContours,
             quadHierarchy,
             Imgproc.RETR_EXTERNAL,
             Imgproc.CHAIN_APPROX_SIMPLE,
         )
 
-        val sx = camW.toDouble() / QUAD_DETECT_W
-        val sy = camH.toDouble() / QUAD_DETECT_H
-        val minArea = QUAD_DETECT_W.toDouble() * QUAD_DETECT_H.toDouble() * 0.14
+        val minArea = totalPx * 0.16
+        val minEdge = min(QUAD_DETECT_W, QUAD_DETECT_H) * 0.22
         var bestArea = minArea
-        var bestQuad: Array<Point>? = null
+        var bestPts: FloatArray? = null
 
         for (c in quadContours) {
             val area = Imgproc.contourArea(c)
             if (area < bestArea) continue
-            c.convertTo(contourPts2f, CvType.CV_32FC2)
-            val peri = Imgproc.arcLength(contourPts2f, true)
-            Imgproc.approxPolyDP(contourPts2f, approxPts, 0.025 * peri, true)
-            val pts = approxPts.toArray()
-            if (pts.size == 4) {
-                approxInt.fromArray(*pts)
-                if (Imgproc.isContourConvex(approxInt)) {
-                    bestArea = area
-                    bestQuad = pts
-                }
+            if (brightDeskMode) {
+                val brRect = Imgproc.boundingRect(c)
+                var bordersTouched = 0
+                if (brRect.x <= 2) bordersTouched++
+                if (brRect.y <= 2) bordersTouched++
+                if (brRect.x + brRect.width >= QUAD_DETECT_W - 2) bordersTouched++
+                if (brRect.y + brRect.height >= QUAD_DETECT_H - 2) bordersTouched++
+                if (bordersTouched >= 3) continue
             }
-        }
+            Imgproc.convexHull(c, hullIndices)
+            val hullIdxArr = hullIndices.toArray()
+            val cArr = c.toArray()
+            if (hullIdxArr.size < 4 || cArr.isEmpty()) continue
 
-        val q = bestQuad ?: return null
-        val ordered = orderQuadCorners(q)
-        for (i in 0 until 4) {
-            ordered[i * 2] = (ordered[i * 2] * sx.toFloat()).coerceIn(0f, camW.toFloat())
-            ordered[i * 2 + 1] = (ordered[i * 2 + 1] * sy.toFloat()).coerceIn(0f, camH.toFloat())
+            var tl = cArr[hullIdxArr[0]]; var tr = tl; var br = tl; var bl = tl
+            var minSum = Double.MAX_VALUE; var maxSum = -Double.MAX_VALUE
+            var minDiff = Double.MAX_VALUE; var maxDiff = -Double.MAX_VALUE
+            for (hi in hullIdxArr) {
+                val p = cArr[hi]
+                val s = p.x + p.y
+                val d = p.y - p.x
+                if (s < minSum) { minSum = s; tl = p }
+                if (s > maxSum) { maxSum = s; br = p }
+                if (d < minDiff) { minDiff = d; tr = p }
+                if (d > maxDiff) { maxDiff = d; bl = p }
+            }
+
+            // 校验四角边长与面积，排除退化三角形/长条
+            val eTop = hypot(tr.x - tl.x, tr.y - tl.y)
+            val eRight = hypot(br.x - tr.x, br.y - tr.y)
+            val eBot = hypot(bl.x - br.x, bl.y - br.y)
+            val eLeft = hypot(tl.x - bl.x, tl.y - bl.y)
+            if (min(min(eTop, eRight), min(eBot, eLeft)) < minEdge) continue
+
+            // 鞋带公式计算四边形面积
+            val quadArea = 0.5 * abs(
+                (tl.x * tr.y - tr.x * tl.y) +
+                    (tr.x * br.y - br.x * tr.y) +
+                    (br.x * bl.y - bl.x * br.y) +
+                    (bl.x * tl.y - tl.x * bl.y),
+            )
+            if (quadArea < minArea) continue
+
+            bestArea = area
+            val sx = camW.toFloat() / QUAD_DETECT_W
+            val sy = camH.toFloat() / QUAD_DETECT_H
+            var x0 = tl.x.toFloat() * sx; var y0 = tl.y.toFloat() * sy
+            var x1 = tr.x.toFloat() * sx; var y1 = tr.y.toFloat() * sy
+            var x2 = br.x.toFloat() * sx; var y2 = br.y.toFloat() * sy
+            var x3 = bl.x.toFloat() * sx; var y3 = bl.y.toFloat() * sy
+            if (brightDeskMode) {
+                val cx = (x0 + x1 + x2 + x3) * 0.25f
+                val cy = (y0 + y1 + y2 + y3) * 0.25f
+                val inset = 0.015f
+                x0 += (cx - x0) * inset; y0 += (cy - y0) * inset
+                x1 += (cx - x1) * inset; y1 += (cy - y1) * inset
+                x2 += (cx - x2) * inset; y2 += (cy - y2) * inset
+                x3 += (cx - x3) * inset; y3 += (cy - y3) * inset
+            }
+            bestPts = floatArrayOf(
+                x0.coerceIn(0f, camW.toFloat()), y0.coerceIn(0f, camH.toFloat()),
+                x1.coerceIn(0f, camW.toFloat()), y1.coerceIn(0f, camH.toFloat()),
+                x2.coerceIn(0f, camW.toFloat()), y2.coerceIn(0f, camH.toFloat()),
+                x3.coerceIn(0f, camW.toFloat()), y3.coerceIn(0f, camH.toFloat()),
+            )
         }
-        return ordered
+        return bestPts
     }
 
-    private fun orderQuadCorners(pts: Array<Point>): FloatArray {
-        val bySum = pts.sortedBy { it.x + it.y }
-        val tl = bySum.first()
-        val br = bySum.last()
-        val byDiff = pts.sortedBy { it.y - it.x }
-        val tr = byDiff.first()
-        val bl = byDiff.last()
-        cornersScratch[0] = tl.x.toFloat(); cornersScratch[1] = tl.y.toFloat()
-        cornersScratch[2] = tr.x.toFloat(); cornersScratch[3] = tr.y.toFloat()
-        cornersScratch[4] = br.x.toFloat(); cornersScratch[5] = br.y.toFloat()
-        cornersScratch[6] = bl.x.toFloat(); cornersScratch[7] = bl.y.toFloat()
-        return cornersScratch
-    }
-
-    /** 池化零分配高斯去摩尔纹 + LAB 通道高光裁剪与 CLAHE 抗反光。 */
     private fun denoiseAndAntiGlare(src: Mat, dst: Mat) {
-        Imgproc.GaussianBlur(src, blurredMat, gaussianKernel, 0.8)
+        Imgproc.GaussianBlur(src, blurredMat, gaussianKernel, 0.7)
         Imgproc.cvtColor(blurredMat, labMat, Imgproc.COLOR_BGR2Lab)
         Core.split(labMat, labChannels)
-        Imgproc.threshold(labChannels[0], labChannels[0], 242.0, 242.0, Imgproc.THRESH_TRUNC)
+        Imgproc.threshold(labChannels[0], labChannels[0], 246.0, 246.0, Imgproc.THRESH_TRUNC)
         clahe.apply(labChannels[0], labChannels[0])
         Core.merge(labChannels, labMat)
         Imgproc.cvtColor(labMat, dst, Imgproc.COLOR_Lab2BGR)
     }
 
-    private fun detectFingerOcclusion(cleanStd: Mat): Boolean {
-        val handCrop = cleanStd.submat(handRoiStd)
-        val riverCrop = cleanStd.submat(riverRoiStd)
+    /**
+     * 纯帧间运动瞬态检测（无任何肤色假设，彻底根除暖色麻将牌误报遮挡问题）：
+     *  - 仅在手晃或挥手抓牌那一瞬间返回 true，静止 100ms 立即恢复识别。
+     */
+    private fun detectMotionTransient(cleanStd: Mat): Boolean {
+        val crop = cleanStd.submat(motionRoiStd)
         try {
-            Imgproc.cvtColor(handCrop, handYcc, Imgproc.COLOR_BGR2YCrCb)
-            Imgproc.cvtColor(riverCrop, riverYcc, Imgproc.COLOR_BGR2YCrCb)
-            Core.inRange(handYcc, SKIN_LOWER, SKIN_UPPER, handSkinMask)
-            Core.inRange(riverYcc, SKIN_LOWER, SKIN_UPPER, riverSkinMask)
-
-            val handSkinRatio =
-                Core.countNonZero(handSkinMask).toDouble() / (handSkinMask.rows() * handSkinMask.cols()).toDouble()
-            val riverSkinRatio =
-                Core.countNonZero(riverSkinMask).toDouble() / (riverSkinMask.rows() * riverSkinMask.cols()).toDouble()
-
-            Imgproc.cvtColor(handCrop, handGray, Imgproc.COLOR_BGR2GRAY)
-            val meanLuma = Core.mean(handGray).`val`[0]
-            val lumaSpike = prevHandMeanLuma >= 0.0 && abs(meanLuma - prevHandMeanLuma) > 38.0
-            prevHandMeanLuma = meanLuma
-
-            return handSkinRatio > 0.09 || riverSkinRatio > 0.09 || lumaSpike
-        } finally {
-            riverCrop.release()
-            handCrop.release()
-        }
-    }
-
-    private fun recognizeRiverHistogram(cleanStd: Mat, outHist: IntArray) {
-        outHist.fill(0)
-        for (i in riverGridRectsStd.indices) {
-            val feat = extractTileFeature(cleanStd, riverGridRectsStd[i]) ?: continue
-            val tileIdx = matchTile(feat)
-            if (tileIdx >= 0 && outHist[tileIdx] < 4) {
-                outHist[tileIdx]++
+            Imgproc.cvtColor(crop, motionGray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.resize(motionGray, currMotionThumb, motionThumbSize, 0.0, 0.0, Imgproc.INTER_AREA)
+            val moving = if (hasPrevMotion &&
+                prevMotionThumb.rows() == currMotionThumb.rows() &&
+                prevMotionThumb.cols() == currMotionThumb.cols()
+            ) {
+                Core.absdiff(currMotionThumb, prevMotionThumb, diffMotionThumb)
+                Imgproc.threshold(diffMotionThumb, diffMotionThumb, 32.0, 255.0, Imgproc.THRESH_BINARY)
+                val ratio = Core.countNonZero(diffMotionThumb).toDouble() / (MOTION_W * MOTION_H).toDouble()
+                ratio > 0.18
+            } else {
+                false
             }
+            currMotionThumb.copyTo(prevMotionThumb)
+            hasPrevMotion = true
+            return moving
+        } finally {
+            crop.release()
         }
     }
 
-    /** 提取 8×8 DCT pHash（单次 bulk JNI 读取）与 6 维 HSV 颜色特征。 */
-    private fun extractTileFeature(cleanStd: Mat, rect: Rect): TileFeature? {
-        val safeX = rect.x.coerceIn(0, cleanStd.cols() - 4)
-        val safeY = rect.y.coerceIn(0, cleanStd.rows() - 4)
-        val safeW = rect.width.coerceAtMost(cleanStd.cols() - safeX)
-        val safeH = rect.height.coerceAtMost(cleanStd.rows() - safeY)
-        val crop = cleanStd.submat(safeY, safeY + safeH, safeX, safeX + safeW)
+    /**
+     * 动态手牌行分割（自适应任意拍摄距离与腾讯欢乐麻将界面布局）：
+     * 在 y ∈ [370, 714] 提取象牙白牌身连通域 -> 按水平行聚类 -> 按单牌宽高比切分黏连牌块。
+     */
+    private fun detectDynamicHandTiles(cleanStd: Mat): Pair<List<DetectedSlotOverlay>, Int> {
+        Imgproc.resize(cleanStd, handSegSmallMat, handSegSmallSize, 0.0, 0.0, Imgproc.INTER_AREA)
+        handSegSmallMat.get(0, 0, handSegSmallRgb)
+        val boxesSmall = MahjongTileClassifier.detectHandBoxesFromRgb(
+            rgb = handSegSmallRgb,
+            width = HAND_SEG_W,
+            height = HAND_SEG_H,
+            isBgr = true,
+            maxTiles = HAND_SLOTS,
+        )
+        if (boxesSmall.isEmpty()) return emptyList<DetectedSlotOverlay>() to 560
+
+        val sx = STD_WIDTH.toFloat() / HAND_SEG_W
+        val sy = STD_HEIGHT.toFloat() / HAND_SEG_H
+        val results = ArrayList<DetectedSlotOverlay>(boxesSmall.size)
+        var rowTopY = STD_HEIGHT
+        for (bs in boxesSmall) {
+            val b = MahjongTileClassifier.TileBox(bs.x * sx, bs.y * sy, bs.w * sx, bs.h * sy)
+            val top = b.y.toInt()
+            if (top < rowTopY) rowTopY = top
+            val ov = classifyBox(cleanStd, b) ?: continue
+            results.add(ov)
+        }
+        return results to rowTopY
+    }
+
+    /** 固定预设 14 槽位回退检测（用于暗色主题/自定义深色牌背兜底）。 */
+    private fun detectFixedHandSlots(cleanStd: Mat): List<DetectedSlotOverlay> {
+        val out = ArrayList<DetectedSlotOverlay>(HAND_SLOTS)
+        val rects = handSlotRectsStd
+        for (i in rects.indices) {
+            val r = rects[i]
+            val box = MahjongTileClassifier.TileBox(r.x.toFloat(), r.y.toFloat(), r.width.toFloat(), r.height.toFloat())
+            val ov = classifyBox(cleanStd, box) ?: continue
+            out.add(ov)
+        }
+        return out
+    }
+
+    /** 动态中央四家牌河采样（避免固定网格漏掉实际出牌）。 */
+    private fun detectDynamicRiverTiles(cleanStd: Mat, handRowTopY: Int, outHist: IntArray) {
+        outHist.fill(0)
+        val rx0 = 250
+        val rx1 = 1030
+        val ry0 = 125
+        val ry1 = (handRowTopY - 16).coerceIn(320, 540)
+        if (ry1 - ry0 < 40) return
+        val roi = cleanStd.submat(ry0, ry1, rx0, rx1)
+        for (c in riverContours) c.release()
+        riverContours.clear()
         try {
-            Imgproc.cvtColor(crop, tileGray, Imgproc.COLOR_BGR2GRAY)
-            Core.meanStdDev(tileGray, meanMat, stdMat)
-            val meanVal = meanMat.get(0, 0)[0]
-            val stdVal = stdMat.get(0, 0)[0]
-            if (meanVal < 85.0 || stdVal < 18.0) return null
+            Imgproc.cvtColor(roi, riverHsv, Imgproc.COLOR_BGR2HSV)
+            Core.inRange(riverHsv, IVORY_LO, IVORY_HI, riverMask)
+            Imgproc.morphologyEx(riverMask, riverMask, Imgproc.MORPH_CLOSE, morphRiverClose)
+            Imgproc.morphologyEx(riverMask, riverMask, Imgproc.MORPH_OPEN, morphOpen3)
+            Imgproc.findContours(riverMask, riverContours, riverHierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
 
-            // 单次 bulk JNI 读取 8×8 DCT 块（较逐像素 get(r, c) 快 ~25×）
-            Imgproc.resize(tileGray, tileResized32, dctSize32, 0.0, 0.0, Imgproc.INTER_AREA)
-            tileResized32.convertTo(tileDctIn, CvType.CV_32F)
-            Core.dct(tileDctIn, tileDctOut)
-            val sub8 = tileDctOut.submat(0, 8, 0, 8)
-            sub8.copyTo(tileDct8x8)
-            sub8.release()
-            tileDct8x8.get(0, 0, dctBlock64)
-
-            System.arraycopy(dctBlock64, 1, acScratch63, 0, 63)
-            acScratch63.sort()
-            val median = acScratch63[31]
-            var hash = 0L
-            for (b in 0 until 64) {
-                if (dctBlock64[b] > median) {
-                    hash = hash or (1L shl b)
+            val raw = ArrayList<MahjongTileClassifier.TileBox>(40)
+            for (c in riverContours) {
+                val r = Imgproc.boundingRect(c)
+                if (r.height in 26..96 && r.width >= 20) {
+                    raw.add(
+                        MahjongTileClassifier.TileBox(
+                            x = (r.x + rx0).toFloat(),
+                            y = (r.y + ry0).toFloat(),
+                            w = r.width.toFloat(),
+                            h = r.height.toFloat(),
+                        ),
+                    )
                 }
             }
+            if (raw.isEmpty()) return
+            val boxes = MahjongTileClassifier.subdivideTileRow(raw, 40)
+            for (b in boxes) {
+                val ov = classifyBox(cleanStd, b) ?: continue
+                if (ov.confidence >= 0.40f && outHist[ov.tileIdx] < 4) {
+                    outHist[ov.tileIdx]++
+                }
+            }
+        } finally {
+            roi.release()
+        }
+    }
 
-            Imgproc.cvtColor(crop, tileHsv, Imgproc.COLOR_BGR2HSV)
-            Core.inRange(tileHsv, RED1_LO, RED1_HI, maskRed1)
-            Core.inRange(tileHsv, RED2_LO, RED2_HI, maskRed2)
-            Core.bitwise_or(maskRed1, maskRed2, maskRed)
-            Core.inRange(tileHsv, GREEN_LO, GREEN_HI, maskGreen)
-            Core.inRange(tileHsv, BLUE_LO, BLUE_HI, maskBlue)
-            Core.inRange(tileHsv, DARK_LO, DARK_HI, maskDark)
-
-            val totalPx = (safeW * safeH).toFloat().coerceAtLeast(1f)
-            val meanHsv = Core.mean(tileHsv).`val`
-            val hueRad = meanHsv[0] * (2.0 * Math.PI / 180.0)
-            return TileFeature(
-                pHash = hash,
-                redRatio = Core.countNonZero(maskRed) / totalPx,
-                greenRatio = Core.countNonZero(maskGreen) / totalPx,
-                blueRatio = Core.countNonZero(maskBlue) / totalPx,
-                darkRatio = Core.countNonZero(maskDark) / totalPx,
-                hueCos = cos(hueRad).toFloat(),
-                hueSin = sin(hueRad).toFloat(),
+    /** 裁剪单张牌内框 [11%..89%] × [10%..90%]，缩放至 24×32 并交由真实分类器识别。 */
+    private fun classifyBox(cleanStd: Mat, box: MahjongTileClassifier.TileBox): DetectedSlotOverlay? {
+        val ix0 = (box.x + box.w * 0.11f).toInt().coerceIn(0, cleanStd.cols() - 8)
+        val iy0 = (box.y + box.h * 0.10f).toInt().coerceIn(0, cleanStd.rows() - 8)
+        val ix1 = (box.x + box.w * 0.89f).toInt().coerceIn(ix0 + 6, cleanStd.cols())
+        val iy1 = (box.y + box.h * 0.90f).toInt().coerceIn(iy0 + 6, cleanStd.rows())
+        val crop = cleanStd.submat(iy0, iy1, ix0, ix1)
+        try {
+            Imgproc.resize(crop, tileResized, descSize, 0.0, 0.0, Imgproc.INTER_AREA)
+            tileResized.get(0, 0, rgbScratch24x32)
+            val desc = classifier.extractDescriptor(rgbScratch24x32, isBgr = true) ?: return null
+            val res = classifier.classify(desc)
+            if (res.tileIdx < 0) return null
+            return DetectedSlotOverlay(
+                rectStd = RectF(box.x, box.y, box.x + box.w, box.y + box.h),
+                tileIdx = res.tileIdx,
+                confidence = res.confidence,
+                descriptor = desc,
             )
         } finally {
             crop.release()
         }
     }
 
-    private fun matchTile(feat: TileFeature): Int {
-        var bestIdx = -1
-        var bestDist = Float.MAX_VALUE
-        for (i in 0 until NUM_TILES) {
-            val tpl = templates[i]
-            val hamming = java.lang.Long.bitCount(feat.pHash xor tpl.pHash) / 64f
-            val colorDist =
-                abs(feat.redRatio - tpl.redRatio) * 2.2f +
-                    abs(feat.greenRatio - tpl.greenRatio) * 2.0f +
-                    abs(feat.blueRatio - tpl.blueRatio) * 2.0f +
-                    abs(feat.darkRatio - tpl.darkRatio) * 1.4f +
-                    hypot(feat.hueCos - tpl.hueCos, feat.hueSin - tpl.hueSin) * 0.25f
-
-            val dist = if (tpl.isUserCalibrated) {
-                hamming * 0.65f + colorDist * 0.35f
-            } else {
-                hamming * 0.30f + colorDist * 0.70f
-            }
-            if (dist < bestDist) {
-                bestDist = dist
-                bestIdx = i
-            }
-        }
-        return if (bestDist <= 0.72f) bestIdx else -1
-    }
-
-    private fun findBestSlotForTile(slotTiles: IntArray, targetTile: Int): Int {
-        if (targetTile < 0) return -1
-        if (slotTiles[HAND_SLOTS - 1] == targetTile) return HAND_SLOTS - 1
-        for (s in HAND_SLOTS - 2 downTo 0) {
+    private fun findBestSlotForTile(slotTiles: IntArray, targetTile: Int, count: Int): Int {
+        if (targetTile < 0 || count <= 0) return -1
+        for (s in count - 1 downTo 0) {
             if (slotTiles[s] == targetTile) return s
         }
         return -1
-    }
-
-    /** EMA 融合快速录入牌面皮肤模板，多次采样可平滑消除反光噪点。 */
-    private fun captureSkinTemplates(cleanStd: Mat): Int {
-        var captured = 0
-        val rects = handSlotRectsStd
-        for (s in 0 until HAND_SLOTS) {
-            val feat = extractTileFeature(cleanStd, rects[s]) ?: continue
-            val tileIdx = calibrationNextTileIdx % NUM_TILES
-            calibrationNextTileIdx = (calibrationNextTileIdx + 1) % NUM_TILES
-            val cur = templates[tileIdx]
-            if (cur.isUserCalibrated) {
-                cur.pHash = feat.pHash
-                cur.redRatio = cur.redRatio * 0.3f + feat.redRatio * 0.7f
-                cur.greenRatio = cur.greenRatio * 0.3f + feat.greenRatio * 0.7f
-                cur.blueRatio = cur.blueRatio * 0.3f + feat.blueRatio * 0.7f
-                cur.darkRatio = cur.darkRatio * 0.3f + feat.darkRatio * 0.7f
-                cur.hueCos = cur.hueCos * 0.3f + feat.hueCos * 0.7f
-                cur.hueSin = cur.hueSin * 0.3f + feat.hueSin * 0.7f
-            } else {
-                templates[tileIdx] = TileTemplate(
-                    pHash = feat.pHash,
-                    redRatio = feat.redRatio,
-                    greenRatio = feat.greenRatio,
-                    blueRatio = feat.blueRatio,
-                    darkRatio = feat.darkRatio,
-                    hueCos = feat.hueCos,
-                    hueSin = feat.hueSin,
-                    isUserCalibrated = true,
-                )
-            }
-            saveTemplateToPrefs(tileIdx, templates[tileIdx])
-            captured++
-        }
-        return captured
-    }
-
-    private fun saveTemplateToPrefs(idx: Int, t: TileTemplate) {
-        prefs.edit()
-            .putString(
-                "tpl_$idx",
-                "${t.pHash},${t.redRatio},${t.greenRatio},${t.blueRatio},${t.darkRatio},${t.hueCos},${t.hueSin}",
-            )
-            .apply()
-    }
-
-    private fun loadTemplatesFromPrefs() {
-        for (i in 0 until NUM_TILES) {
-            val raw = prefs.getString("tpl_$i", null) ?: continue
-            val parts = raw.split(",")
-            if (parts.size != 7) continue
-            runCatching {
-                templates[i] = TileTemplate(
-                    pHash = parts[0].toLong(),
-                    redRatio = parts[1].toFloat(),
-                    greenRatio = parts[2].toFloat(),
-                    blueRatio = parts[3].toFloat(),
-                    darkRatio = parts[4].toFloat(),
-                    hueCos = parts[5].toFloat(),
-                    hueSin = parts[6].toFloat(),
-                    isUserCalibrated = true,
-                )
-            }
-        }
-    }
-
-    private fun buildDefaultTemplate(idx: Int): TileTemplate {
-        val rank = idx % 9
-        return when (idx) {
-            in 0..8 -> TileTemplate(
-                pHash = (0x0F0F0F0F0F0F0F0FL xor (rank.toLong() * 0x11111L)),
-                redRatio = 0.14f, greenRatio = 0.01f, blueRatio = 0.01f,
-                darkRatio = 0.12f + rank * 0.01f, hueCos = 1.0f, hueSin = 0.05f,
-            )
-            in 9..17 -> TileTemplate(
-                pHash = (0x3333CCCC3333CCCCL xor (rank.toLong() * 0x22222L)),
-                redRatio = if (rank == 0 || rank >= 6) 0.11f else 0.05f,
-                greenRatio = 0.09f, blueRatio = 0.11f, darkRatio = 0.08f,
-                hueCos = -0.35f, hueSin = 0.90f,
-            )
-            in 18..26 -> TileTemplate(
-                pHash = (0x5555AAAA5555AAAAL xor (rank.toLong() * 0x33333L)),
-                redRatio = if (rank in listOf(0, 4, 6, 8)) 0.06f else 0.01f,
-                greenRatio = 0.18f + (rank % 4) * 0.02f, blueRatio = 0.02f,
-                darkRatio = 0.06f, hueCos = -0.50f, hueSin = 0.85f,
-            )
-            31 -> TileTemplate(0x00187E7E7E180000L, 0.24f, 0.0f, 0.0f, 0.02f, 1.0f, 0.0f) // 红中
-            32 -> TileTemplate(0x003C66667E663C00L, 0.0f, 0.24f, 0.0f, 0.02f, -0.5f, 0.86f) // 发财
-            33 -> TileTemplate(0xFF818181818181FFuL.toLong(), 0.0f, 0.0f, 0.08f, 0.03f, -0.7f, -0.7f) // 白板
-            else -> TileTemplate(
-                pHash = (0x18183C3C7E181800L xor ((idx - 27).toLong() * 0x44444L)),
-                redRatio = 0.0f, greenRatio = 0.01f, blueRatio = 0.02f,
-                darkRatio = 0.20f, hueCos = 0.0f, hueSin = 0.0f,
-            )
-        }
     }
 
     private fun buildTencentHandSlots(preset: AspectPreset): Array<Rect> {
@@ -916,24 +900,6 @@ class ScreenARVisionPipeline(
         return slots.toTypedArray()
     }
 
-    private fun buildTencentRiverGrid(): List<Rect> {
-        val cells = ArrayList<Rect>(32)
-        val cellW = 48
-        val cellH = 54
-        for (row in 0 until 2) {
-            for (col in 0 until 6) {
-                cells.add(Rect(486 + col * 52, 412 + row * 56, cellW, cellH))
-                cells.add(Rect(486 + col * 52, 184 + row * 56, cellW, cellH))
-            }
-        }
-        for (row in 0 until 4) {
-            cells.add(Rect(352, 240 + row * 56, cellW, cellH))
-            cells.add(Rect(880, 240 + row * 56, cellW, cellH))
-        }
-        return cells
-    }
-
-    /** 4 组腾讯欢乐麻将典型演示残局（直接走真实 4KB LoopedWSP 脑核推演）。 */
     private fun buildDemoScenarios(): List<DemoScenario> {
         fun river(vararg pairs: Pair<Int, Int>): IntArray =
             IntArray(NUM_TILES).also { for ((i, c) in pairs) it[i] = c }
@@ -965,7 +931,6 @@ class ScreenARVisionPipeline(
         )
     }
 
-    /** 整块拷贝 Y/U/V 平面到 JVM 缓存再交错 NV21，消除 46 万次 JNI DirectByteBuffer.get(int)。 */
     private fun imageProxyToBgrMat(imageProxy: ImageProxy): Mat? {
         val img: Image = imageProxy.image ?: return null
         val width = img.width
@@ -1055,21 +1020,16 @@ class ScreenARVisionPipeline(
         const val HAND_SLOTS = 14
         private const val QUAD_DETECT_W = 320
         private const val QUAD_DETECT_H = 180
+        private const val HAND_SEG_W = 960
+        private const val HAND_SEG_H = 540
+        private const val MOTION_W = 140
+        private const val MOTION_H = 36
         private const val NUM_TILES = MultiRuleMahjongBrain.NUM_TILES
-        private const val MIN_FRAME_INTERVAL_MS = 100L // 10 FPS
+        private const val MIN_FRAME_INTERVAL_MS = 100L
         private const val PREFS_NAME = "mahjong_ar_skin_templates"
 
-        private val SKIN_LOWER = Scalar(0.0, 133.0, 77.0)
-        private val SKIN_UPPER = Scalar(255.0, 173.0, 127.0)
-        private val RED1_LO = Scalar(0.0, 70.0, 60.0)
-        private val RED1_HI = Scalar(12.0, 255.0, 255.0)
-        private val RED2_LO = Scalar(165.0, 70.0, 60.0)
-        private val RED2_HI = Scalar(180.0, 255.0, 255.0)
-        private val GREEN_LO = Scalar(38.0, 55.0, 55.0)
-        private val GREEN_HI = Scalar(85.0, 255.0, 255.0)
-        private val BLUE_LO = Scalar(95.0, 65.0, 55.0)
-        private val BLUE_HI = Scalar(132.0, 255.0, 255.0)
-        private val DARK_LO = Scalar(0.0, 0.0, 0.0)
-        private val DARK_HI = Scalar(180.0, 255.0, 75.0)
+        // 宽容象牙白/浅米黄牌面 HSV 阈值（抗暖冷色偏，同时排除绿/蓝桌布）
+        private val IVORY_LO = Scalar(0.0, 0.0, 118.0)
+        private val IVORY_HI = Scalar(180.0, 105.0, 255.0)
     }
 }

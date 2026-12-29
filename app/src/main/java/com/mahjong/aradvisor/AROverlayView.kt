@@ -19,15 +19,15 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * 生产级 60/120 FPS 零分配 AR 覆盖层：
- *  - 帧率无关临界阻尼插值（alpha = 1 - exp(-dt * 20)），消除 10Hz 视觉输入引起的跳动。
- *  - 拖拽角点时 0ms 即时响应 + 精准十字准星放大标尺 + 触觉反馈。
- *  - 手动微调模式下自动叠加 14 张手牌透视引导线框，对齐腾讯欢乐麻将全面屏/标准屏。
- *  - `onDraw()` 零堆内存分配（预分配 RectF/Path/FloatArray/文案查表数组 + 渐变缓存）。
- *  - 可折叠 34 张牌剩余张数小雷达（万/筒/条/字 分行徽标 + 绝张红警示 + 推荐牌高亮框）。
+ * 生产级 60/120 FPS 零分配 AR 覆盖层（v1.2.0）：
+ *  - 移除遮挡视线的中央红色警告弹窗；瞬态晃动时平滑保持上一帧 AR 瞄准框不闪烁。
+ *  - 实时绘制每张已识别手牌的半透明青色小框与牌名徽章（如 `3万`、`7筒`、`中`），
+ *    用户一眼核对识别结果，点击任意牌框即可弹出 34 牌快速校准面板。
+ *  - 推荐弃牌框通过逆透视矩阵 H_std_to_cam 精确贴合目标牌面，并以 60/120 FPS 临界阻尼插值平滑追踪。
  */
 class AROverlayView @JvmOverloads constructor(
     context: Context,
@@ -36,6 +36,7 @@ class AROverlayView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     var onCornerDragged: ((cornerIdx: Int, normX: Float, normY: Float) -> Unit)? = null
+    var onDetectedTileTapped: ((ScreenARVisionPipeline.DetectedSlotOverlay) -> Unit)? = null
 
     private var packet: ScreenARVisionPipeline.FramePacket? = null
     private var showHandlesAlways: Boolean = false
@@ -56,13 +57,18 @@ class AROverlayView @JvmOverloads constructor(
     private val sxBuf = FloatArray(4)
     private val syBuf = FloatArray(4)
 
-    // 预分配绘图几何与渐变缓存（onDraw 零分配）
+    // 点击命中缓存（最多 14 张手牌，避免 onTouchEvent 反复做透视投影）
+    private val hitBounds = FloatArray(14 * 4)
+    private var hitCount: Int = 0
+    private var hitSlotsRef: List<ScreenARVisionPipeline.DetectedSlotOverlay> = emptyList()
+
+    // 预分配绘图几何与渐变缓存
     private val quadPath = Path()
     private val guidePath = Path()
+    private val chipRect = RectF()
     private val badgeRect = RectF()
     private val radarPanelRect = RectF()
     private val radarCellRect = RectF()
-    private val occRect = RectF()
     private var cachedShaderTopY = -1000f
     private var cachedShaderBotY = -1000f
     private var cachedShaderLeftX = -1000f
@@ -71,18 +77,35 @@ class AROverlayView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
 
-    // 赛博朋克霓虹画笔
     private val screenBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dp(1.6f)
-        color = Color.argb(150, 0, 240, 255)
+        strokeWidth = dp(1.5f)
+        color = Color.argb(145, 0, 240, 255)
     }
 
     private val guideSlotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dp(1.1f)
-        color = Color.argb(115, 0, 240, 255)
+        strokeWidth = dp(1.0f)
+        color = Color.argb(100, 0, 240, 255)
         pathEffect = DashPathEffect(floatArrayOf(dp(4f), dp(3f)), 0f)
+    }
+
+    private val detectedBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.2f)
+        color = Color.argb(150, 0, 240, 255)
+    }
+
+    private val detectedChipBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(205, 8, 16, 30)
+    }
+
+    private val detectedChipTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(214, 250, 255)
+        textSize = dp(9.0f)
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
 
     private val reticleGlowOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -211,24 +234,6 @@ class AROverlayView @JvmOverloads constructor(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
-    private val occlusionBannerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.argb(215, 130, 18, 42)
-    }
-
-    private val occlusionBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1.5f)
-        color = Color.rgb(255, 92, 128)
-    }
-
-    private val occlusionTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = dp(12.5f)
-        textAlign = Paint.Align.CENTER
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-    }
-
     fun updateFrame(framePacket: ScreenARVisionPipeline.FramePacket) {
         packet = framePacket
         postInvalidateOnAnimation()
@@ -261,12 +266,11 @@ class AROverlayView @JvmOverloads constructor(
         val cw = p.camWidth.toFloat()
         val ch = p.camHeight.toFloat()
 
-        // 与 CameraX PreviewView.ScaleType.FILL_CENTER 严格对齐的映射参数
         val scale = max(vw / cw, vh / ch)
         val offsetX = (vw - cw * scale) * 0.5f
         val offsetY = (vh - ch * scale) * 0.5f
 
-        // 1. 更新手机 A 屏幕四角目标坐标并执行临界阻尼插值
+        // 1. 屏幕边框插值平滑追踪
         if (draggingCornerIdx < 0) {
             for (i in 0 until 4) {
                 targetViewCorners[i * 2] = p.cornerQuadCam[i * 2] * scale + offsetX
@@ -282,12 +286,11 @@ class AROverlayView @JvmOverloads constructor(
             }
         }
 
-        // 绘制发光屏幕轮廓
         screenBorderPaint.color = when {
-            p.isOccluded -> Color.argb(195, 255, 71, 105)
             p.isManualMode -> Color.argb(200, 255, 196, 40)
-            p.isAutoLocked -> Color.argb(175, 0, 240, 255)
-            else -> Color.argb(120, 140, 165, 195)
+            p.isOccluded -> Color.argb(145, 255, 196, 40)
+            p.isAutoLocked -> Color.argb(160, 0, 240, 255)
+            else -> Color.argb(90, 140, 165, 195)
         }
         quadPath.reset()
         quadPath.moveTo(smoothViewCorners[0], smoothViewCorners[1])
@@ -297,16 +300,20 @@ class AROverlayView @JvmOverloads constructor(
         quadPath.close()
         canvas.drawPath(quadPath, screenBorderPaint)
 
-        // 2. 手动微调或失锁状态时，投影 14 张手牌透视引导线框帮助精准对齐
-        val showGuide = showHandlesAlways || p.isManualMode || !p.isAutoLocked
-        if (showGuide && !p.isOccluded) {
+        // 2. 仅手动微调模式下叠加 14 张手牌透视引导虚线框
+        val showHandles = showHandlesAlways || p.isManualMode
+        if (showHandles) {
             drawHandSlotWireframe(canvas, p.handSlotsStd, p.invHomography, scale, offsetX, offsetY)
         }
 
-        // 3. 逆透视变换 H_std_to_cam 投射赛博朋克推荐弃牌 AR 高亮瞄准框
+        // 3. 绘制所有实时识别手牌的小框与牌名徽章（方便核对 & 点击 1 秒校准）
+        val detected = p.detectedSlots
+        drawDetectedTileOverlays(canvas, detected, p.recommendedSlot, p.invHomography, scale, offsetX, offsetY)
+
+        // 4. 逆透视变换绘制推荐弃牌赛博朋克高亮瞄准框（瞬态晃动时平滑维持，不闪烁消失）
         val advice = p.advice
         val slotRect = p.slotRectStd
-        if (advice != null && slotRect != null && !p.isOccluded) {
+        if (advice != null && slotRect != null) {
             projectRectThroughInverseH(slotRect, p.invHomography, scale, offsetX, offsetY, targetReticlePts)
             if (!hasInitializedReticle) {
                 System.arraycopy(targetReticlePts, 0, smoothReticlePts, 0, 8)
@@ -316,23 +323,13 @@ class AROverlayView @JvmOverloads constructor(
                     smoothReticlePts[i] += (targetReticlePts[i] - smoothReticlePts[i]) * lerpAlpha
                 }
             }
-            drawCyberpunkReticle(canvas, smoothReticlePts, advice.tileName, nowMs)
+            drawCyberpunkReticle(canvas, smoothReticlePts, advice.recommendedTile, nowMs)
         } else {
             hasInitializedReticle = false
-            if (p.isOccluded) {
-                val bannerW = dp(256f)
-                val bannerH = dp(36f)
-                val rx = (vw - bannerW) * 0.5f
-                val ry = vh * 0.45f
-                occRect.set(rx, ry, rx + bannerW, ry + bannerH)
-                canvas.drawRoundRect(occRect, dp(18f), dp(18f), occlusionBannerPaint)
-                canvas.drawRoundRect(occRect, dp(18f), dp(18f), occlusionBorderPaint)
-                canvas.drawText("⚠ 手指遮挡 / 强反光 · 已冻结记牌", vw * 0.5f, ry + dp(23f), occlusionTextPaint)
-            }
         }
 
-        // 4. 四角拖拽锚点与精确十字放大标尺
-        if (showGuide) {
+        // 5. 手动微调四角拖拽锚点与十字放大标尺
+        if (showHandles) {
             for (i in 0 until 4) {
                 val x = smoothViewCorners[i * 2]
                 val y = smoothViewCorners[i * 2 + 1]
@@ -351,22 +348,77 @@ class AROverlayView @JvmOverloads constructor(
                 canvas.drawCircle(x, y, outerR, handleOuterPaint)
                 canvas.drawCircle(x, y, dp(6.5f), handleInnerPaint)
                 canvas.drawCircle(x, y, dp(6.5f), handleStrokePaint)
-
-                val labelY = if (active) y - dp(26f) else y - dp(12f)
-                canvas.drawText(CORNER_LABELS[i], x, labelY, handleLabelPaint)
+                canvas.drawText(CORNER_LABELS[i], x, if (active) y - dp(26f) else y - dp(12f), handleLabelPaint)
             }
         }
 
-        // 5. 可折叠 34 张牌剩余张数小雷达（平滑淡入/滑出）
+        // 6. 可折叠 34 张牌剩余张数小雷达
         val targetAlpha = if (radarVisible && advice != null) 1f else 0f
         radarAlphaFactor += (targetAlpha - radarAlphaFactor) * (1f - exp(-dtSec * 14f))
         if (advice != null && radarAlphaFactor > 0.03f) {
             drawRemainingTileRadar(canvas, advice.remainingCounts, advice.recommendedTile, radarAlphaFactor)
         }
 
-        // 持续 60/120 FPS 驱动扫描线与呼吸光晕
         if (hasInitializedReticle || abs(targetAlpha - radarAlphaFactor) > 0.01f || draggingCornerIdx >= 0) {
             postInvalidateOnAnimation()
+        }
+    }
+
+    private fun drawDetectedTileOverlays(
+        canvas: Canvas,
+        slots: List<ScreenARVisionPipeline.DetectedSlotOverlay>,
+        recSlotIdx: Int,
+        invH: FloatArray,
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float,
+    ) {
+        val count = min(slots.size, 14)
+        hitCount = count
+        hitSlotsRef = slots
+        if (count == 0) return
+
+        val chipH = dp(14f)
+        for (i in 0 until count) {
+            val ov = slots[i]
+            projectRectThroughInverseH(ov.rectStd, invH, scale, offsetX, offsetY, slotQuadPts)
+
+            val minX = minOf(slotQuadPts[0], slotQuadPts[2], slotQuadPts[4], slotQuadPts[6])
+            val maxX = maxOf(slotQuadPts[0], slotQuadPts[2], slotQuadPts[4], slotQuadPts[6])
+            val minY = minOf(slotQuadPts[1], slotQuadPts[3], slotQuadPts[5], slotQuadPts[7])
+            val maxY = maxOf(slotQuadPts[1], slotQuadPts[3], slotQuadPts[5], slotQuadPts[7])
+            val hb = i * 4
+            hitBounds[hb] = minX; hitBounds[hb + 1] = minY; hitBounds[hb + 2] = maxX; hitBounds[hb + 3] = maxY
+
+            // 推荐弃牌槽由高光瞄准框负责，不再重复画细青框
+            if (i != recSlotIdx) {
+                guidePath.reset()
+                guidePath.moveTo(slotQuadPts[0], slotQuadPts[1])
+                guidePath.lineTo(slotQuadPts[2], slotQuadPts[3])
+                guidePath.lineTo(slotQuadPts[4], slotQuadPts[5])
+                guidePath.lineTo(slotQuadPts[6], slotQuadPts[7])
+                guidePath.close()
+                canvas.drawPath(guidePath, detectedBoxPaint)
+            }
+
+            // 牌底紧凑半透明识别标签（点击可直接校准）
+            val shortLabel = MultiRuleMahjongBrain.TILE_SHORT[ov.tileIdx]
+            val cx = (slotQuadPts[4] + slotQuadPts[6]) * 0.5f
+            val cy = (slotQuadPts[5] + slotQuadPts[7]) * 0.5f + dp(1f)
+            val chipW = max(dp(20f), detectedChipTextPaint.measureText(shortLabel) + dp(6f))
+            chipRect.set(cx - chipW * 0.5f, cy - chipH * 0.5f, cx + chipW * 0.5f, cy + chipH * 0.5f)
+            detectedChipBgPaint.color = if (i == recSlotIdx) {
+                Color.argb(228, 128, 18, 64)
+            } else {
+                Color.argb(196, 8, 16, 30)
+            }
+            canvas.drawRoundRect(chipRect, dp(4f), dp(4f), detectedChipBgPaint)
+            detectedChipTextPaint.color = if (i == recSlotIdx) {
+                Color.rgb(255, 224, 240)
+            } else {
+                Color.rgb(198, 248, 255)
+            }
+            canvas.drawText(shortLabel, cx, cy + dp(3.2f), detectedChipTextPaint)
         }
     }
 
@@ -412,7 +464,7 @@ class AROverlayView @JvmOverloads constructor(
         }
     }
 
-    private fun drawCyberpunkReticle(canvas: Canvas, pts: FloatArray, tileName: String, nowMs: Long) {
+    private fun drawCyberpunkReticle(canvas: Canvas, pts: FloatArray, recTileIdx: Int, nowMs: Long) {
         val t = nowMs % 1800L
         val pulse = (0.5 + 0.5 * sin(t / 1800.0 * Math.PI * 2.0)).toFloat()
 
@@ -425,7 +477,6 @@ class AROverlayView @JvmOverloads constructor(
 
         val topY = minOf(pts[1], pts[3])
         val botY = maxOf(pts[5], pts[7])
-        // 仅当边框位移 > 4px 时重建 LinearGradient，避免 60/120 FPS 频繁分配 Shader
         if (cachedReticleShader == null ||
             abs(pts[0] - cachedShaderLeftX) > 4f ||
             abs(topY - cachedShaderTopY) > 4f ||
@@ -445,45 +496,30 @@ class AROverlayView @JvmOverloads constructor(
         reticleFill.alpha = (165 + pulse * 90).toInt()
         canvas.drawPath(quadPath, reticleFill)
 
-        // 多层霓虹呼吸辉光
         reticleGlowOuter.alpha = (60 + pulse * 85).toInt()
         reticleGlowMid.alpha = (150 + pulse * 95).toInt()
         canvas.drawPath(quadPath, reticleGlowOuter)
         canvas.drawPath(quadPath, reticleGlowMid)
         canvas.drawPath(quadPath, reticleCore)
 
-        // 透视方向四角战术准星折线
         val frac = 0.27f
         for (i in 0 until 4) {
             val prev = (i + 3) % 4
             val next = (i + 1) % 4
             val x = pts[i * 2]
             val y = pts[i * 2 + 1]
-            canvas.drawLine(
-                x + (pts[prev * 2] - x) * frac,
-                y + (pts[prev * 2 + 1] - y) * frac,
-                x, y, cornerBracketPaint,
-            )
-            canvas.drawLine(
-                x, y,
-                x + (pts[next * 2] - x) * frac,
-                y + (pts[next * 2 + 1] - y) * frac,
-                cornerBracketPaint,
-            )
+            canvas.drawLine(x + (pts[prev * 2] - x) * frac, y + (pts[prev * 2 + 1] - y) * frac, x, y, cornerBracketPaint)
+            canvas.drawLine(x, y, x + (pts[next * 2] - x) * frac, y + (pts[next * 2 + 1] - y) * frac, cornerBracketPaint)
         }
 
-        // 框内平滑激光扫描线
         val s = t / 1800f
         canvas.drawLine(
-            pts[0] + (pts[6] - pts[0]) * s,
-            pts[1] + (pts[7] - pts[1]) * s,
-            pts[2] + (pts[4] - pts[2]) * s,
-            pts[3] + (pts[5] - pts[3]) * s,
+            pts[0] + (pts[6] - pts[0]) * s, pts[1] + (pts[7] - pts[1]) * s,
+            pts[2] + (pts[4] - pts[2]) * s, pts[3] + (pts[5] - pts[3]) * s,
             scanlinePaint,
         )
 
-        // 悬浮“打 XX”赛博徽章
-        val label = BADGE_LABELS[packet?.advice?.recommendedTile ?: 0]
+        val label = BADGE_LABELS[recTileIdx.coerceIn(0, 33)]
         val tw = badgeTextPaint.measureText(label)
         val bw = tw + dp(20f)
         val bh = dp(26f)
@@ -495,7 +531,6 @@ class AROverlayView @JvmOverloads constructor(
         canvas.drawText(label, cx, cy + dp(4.8f), badgeTextPaint)
     }
 
-    /** 零分配渲染右下角 34 张牌剩余张数小雷达。 */
     private fun drawRemainingTileRadar(canvas: Canvas, remaining: IntArray, recTile: Int, factor: Float) {
         val cols = 9
         val suitLabelW = dp(14f)
@@ -554,9 +589,6 @@ class AROverlayView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val p = packet ?: return false
-        if (!showHandlesAlways && !p.isManualMode && p.isAutoLocked) {
-            return false
-        }
         val vw = width.toFloat().coerceAtLeast(1f)
         val vh = height.toFloat().coerceAtLeast(1f)
         val cw = p.camWidth.toFloat().coerceAtLeast(1f)
@@ -565,29 +597,51 @@ class AROverlayView @JvmOverloads constructor(
         val offsetX = (vw - cw * scale) * 0.5f
         val offsetY = (vh - ch * scale) * 0.5f
 
+        val showHandles = showHandlesAlways || p.isManualMode
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                var hit = -1
-                var bestDist = dp(44f)
-                for (i in 0 until 4) {
-                    val d = hypot(event.x - smoothViewCorners[i * 2], event.y - smoothViewCorners[i * 2 + 1])
-                    if (d < bestDist) {
-                        bestDist = d
-                        hit = i
+                // 1. 手动微调模式下优先命中四角拖拽锚点
+                if (showHandles) {
+                    var hit = -1
+                    var bestDist = dp(44f)
+                    for (i in 0 until 4) {
+                        val d = hypot(event.x - smoothViewCorners[i * 2], event.y - smoothViewCorners[i * 2 + 1])
+                        if (d < bestDist) {
+                            bestDist = d
+                            hit = i
+                        }
+                    }
+                    if (hit >= 0) {
+                        draggingCornerIdx = hit
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        postInvalidateOnAnimation()
+                        return true
                     }
                 }
-                if (hit >= 0) {
-                    draggingCornerIdx = hit
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    postInvalidateOnAnimation()
-                    return true
+                // 2. 点击任意已识别手牌小框触发「点哪张校哪张」
+                val pad = dp(6f)
+                for (i in hitCount - 1 downTo 0) {
+                    val hb = i * 4
+                    if (event.x >= hitBounds[hb] - pad &&
+                        event.x <= hitBounds[hb + 2] + pad &&
+                        event.y >= hitBounds[hb + 1] - pad &&
+                        event.y <= hitBounds[hb + 3] + dp(12f)
+                    ) {
+                        val ov = hitSlotsRef.getOrNull(i)
+                        if (ov != null) {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onDetectedTileTapped?.invoke(ov)
+                            return true
+                        }
+                    }
                 }
+                return false
             }
             MotionEvent.ACTION_MOVE -> {
                 if (draggingCornerIdx >= 0) {
-                    val normX = ((event.x - offsetX) / scale / cw).coerceIn(0.02f, 0.98f)
-                    val normY = ((event.y - offsetY) / scale / ch).coerceIn(0.02f, 0.98f)
-                    // 0ms 即时跟手反馈，消除拖拽延迟
+                    val normX = ((event.x - offsetX) / scale / cw).coerceIn(0.01f, 0.99f)
+                    val normY = ((event.y - offsetY) / scale / ch).coerceIn(0.01f, 0.99f)
                     val vx = normX * cw * scale + offsetX
                     val vy = normY * ch * scale + offsetY
                     targetViewCorners[draggingCornerIdx * 2] = vx
@@ -619,9 +673,7 @@ class AROverlayView @JvmOverloads constructor(
         private val BADGE_LABELS = Array(34) { idx -> "打 ${MultiRuleMahjongBrain.TILE_NAMES[idx]}" }
         private val RADAR_CELL_TEXT: Array<Array<String>> = Array(34) { idx ->
             val shortPrefix = when (idx) {
-                in 0..8 -> "${(idx % 9) + 1}"
-                in 9..17 -> "${(idx % 9) + 1}"
-                in 18..26 -> "${(idx % 9) + 1}"
+                in 0..26 -> "${(idx % 9) + 1}"
                 else -> MultiRuleMahjongBrain.TILE_SHORT[idx]
             }
             Array(5) { rem -> if (idx < 27) "$shortPrefix:$rem" else "$shortPrefix$rem" }

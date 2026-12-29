@@ -1,6 +1,7 @@
 package com.mahjong.aradvisor
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -20,6 +21,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -40,15 +42,12 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * 生产级双机物理隔离麻将 AR 军师主界面（v1.1.0）。
+ * 生产级双机物理隔离麻将 AR 军师主界面（v1.2.0）。
  *
- * UI 层次：
- *  - 底层：CameraX PreviewView（PERFORMANCE 模式，GPU SurfaceView 零拷贝直出）
- *  - 中层：AROverlayView（60/120 FPS 临界阻尼插值 AR 透视框 + 14 槽引导线 + 可折叠 34 牌雷达）
- *  - 顶部玻璃态指挥栏：物理隔离呼吸徽标 + 帧率/耗时遥测 + 雷达/演示快捷开关 + 6 大规则热切换
- *  - 右上战术决策卡片：拟真麻将牌面图标 + 「打 XX」大字主指令 + 余张提示 + Top-3 候选对比
- *  - 左下精简控制坞：语音 / 自动-微调 / 16:9-20:9 / 四角归位 / 皮肤录入（长按重置） / 新局重置
- *  - 居中非侵入式提示胶囊（替代高频 Toast 干扰）
+ * 新增实拍体验：
+ *  - 移除阻塞屏幕的红色遮挡弹窗，顶部状态徽标动态反映「已锁定 X 张手牌 / 移动防抖 / 寻屏中」。
+ *  - 点击取景画面中任意已识别牌面小框，或点击「皮肤校准」，弹出 34 牌网格选择器，
+ *    点击真实牌面即可 1 秒绑定自定义皮肤并永久本地缓存（0 联网）。
  */
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
@@ -127,6 +126,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             cornerModeButton.text = "微调中"
             resetCornersButton.visibility = View.VISIBLE
         }
+        overlayView.onDetectedTileTapped = { overlay ->
+            showTileCalibrationPicker(overlay)
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
@@ -150,7 +152,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setBackgroundColor(Color.parseColor("#FF050A12"))
         }
 
-        // 1. CameraX 预览视图（GPU SurfaceView 零拷贝性能模式）
+        // 1. CameraX 预览视图
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.PERFORMANCE
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -186,16 +188,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         airGapBadge = TextView(this).apply {
-            text = "● 物理隔离 · 0联网"
+            text = "● 寻屏中 · 0联网"
             textSize = 10.5f
-            setTextColor(Color.rgb(52, 255, 178))
+            setTextColor(Color.rgb(0, 240, 255))
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setPadding(dp(8f), dp(2f), dp(8f), dp(2f))
-            background = GradientDrawable().apply {
-                setColor(Color.argb(70, 12, 160, 108))
-                cornerRadius = dpf(10f)
-                setStroke(dp(1f), Color.argb(180, 52, 255, 178))
-            }
+            background = badgeBg(Color.argb(70, 0, 120, 150), Color.argb(180, 0, 240, 255))
         }
         statusRow.addView(airGapBadge)
 
@@ -301,7 +299,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             },
         )
 
-        // 4. 右上角战术决策 Hero 卡片（拟真牌面 + 主指令 + Top-3 候选对比）
+        // 4. 右上角战术决策 Hero 卡片
         decisionCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -378,7 +376,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             setTextColor(Color.WHITE)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
-            background = glassPanel(bgAlpha = 225, strokeColor = Color.argb(180, 0, 240, 255), radiusDp = 16f)
+            background = glassPanel(bgAlpha = 230, strokeColor = Color.argb(180, 0, 240, 255), radiusDp = 16f)
         }
         root.addView(
             inlineBanner,
@@ -415,8 +413,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             updateActionButtonStyle(cornerModeButton, nextManual, warm = true)
             resetCornersButton.visibility = if (nextManual) View.VISIBLE else View.GONE
             showBanner(
-                if (nextManual) "拖拽 4 个圆点对齐手机 A 屏幕，并核对青色 14 槽参考框"
-                else "已切回自动屏幕追踪（0.25× 降采样加速）",
+                if (nextManual) "拖拽 4 个圆点对齐手机 A 屏幕；平时推荐自动追踪"
+                else "已切回自动识别（圆角屏幕凸包追踪 + 动态手牌分割）",
                 durationMs = 2600L,
             )
         }
@@ -425,24 +423,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         aspectButton = createActionButton("16:9 标准") {
             val preset = visionPipeline.toggleAspectPreset()
             aspectButton.text = preset.label
-            showBanner("已切换手牌槽位比例为「${preset.label}」", durationMs = 1800L)
+            showBanner("已切换回退槽位比例为「${preset.label}」", durationMs = 1800L)
         }
         dock.addView(aspectButton, actionLp())
 
         resetCornersButton = createActionButton("归位") {
             visionPipeline.resetCornersToDefault()
-            showBanner("已重置四角锚点至默认居中位置", durationMs = 1600L)
+            showBanner("已重置四角锚点至默认全画幅", durationMs = 1600L)
         }.apply { visibility = View.GONE }
         dock.addView(resetCornersButton, actionLp())
 
-        calibButton = createActionButton("皮肤录入") {
-            visionPipeline.triggerSkinCalibration()
-            showBanner("将在下一清晰帧以 EMA 融合方式录入牌面特征（长按可恢复默认）", durationMs = 2400L)
+        calibButton = createActionButton("皮肤校准") {
+            showTileCalibrationPicker(null)
         }.apply {
             setOnLongClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 visionPipeline.resetSkinTemplates()
-                showBanner("已清除自定义缓存，恢复内置 34 张先验模板", isWarning = true, durationMs = 2200L)
+                showBanner("已清除自定义校准，恢复内置 34 张渲染模板", isWarning = true, durationMs = 2200L)
                 true
             }
         }
@@ -471,11 +468,124 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         setContentView(root)
     }
 
+    /**
+     * 34 张牌快速校准弹窗：
+     *  - 若用户点击画面中某张已识别牌的小框触发（targetOverlay != null），点击实际牌面即可 1 秒永久绑定该皮肤。
+     *  - 若点击底部「皮肤校准」触发（targetOverlay == null），提供清晰指引及一键重置模板入口。
+     */
+    private fun showTileCalibrationPicker(targetOverlay: ScreenARVisionPipeline.DetectedSlotOverlay?) {
+        val currentName = if (targetOverlay != null) {
+            MultiRuleMahjongBrain.TILE_NAMES[targetOverlay.tileIdx]
+        } else {
+            null
+        }
+        val title = if (targetOverlay?.descriptor != null) {
+            "点选实际牌面以永久校准（当前识别为：$currentName）"
+        } else {
+            "皮肤快速校准（已自定义 ${visionPipeline.calibratedTemplateCount()}/34 张）"
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            setBackgroundColor(Color.rgb(10, 18, 32))
+        }
+
+        val hint = TextView(this).apply {
+            text = if (targetOverlay?.descriptor != null) {
+                "点击下方正确的牌面按钮，即可将该牌面特征永久写入本地缓存："
+            } else {
+                "直接点击摄像头画面中任意一张已识别手牌底部的小标签（如 3万、7筒），即可 1 秒精准校准该皮肤。"
+            }
+            setTextColor(Color.rgb(192, 224, 240))
+            textSize = 11.5f
+            setPadding(0, 0, 0, dp(8f))
+        }
+        container.addView(hint)
+
+        var dialogRef: AlertDialog? = null
+
+        if (targetOverlay?.descriptor != null) {
+            val scroll = ScrollView(this)
+            val rowsWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val rowDefs = arrayOf(
+                0..8,
+                9..17,
+                18..26,
+                27..33,
+            )
+            for (range in rowDefs) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                for (tileIdx in range) {
+                    val b = Button(this).apply {
+                        text = MultiRuleMahjongBrain.TILE_SHORT[tileIdx]
+                        textSize = 10.5f
+                        isAllCaps = false
+                        minHeight = 0; minimumHeight = 0
+                        minWidth = 0; minimumWidth = 0
+                        setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+                        setTextColor(tileGlyphColor(tileIdx))
+                        background = GradientDrawable().apply {
+                            setColor(Color.rgb(248, 244, 234))
+                            cornerRadius = dpf(5f)
+                            setStroke(
+                                dp(if (tileIdx == targetOverlay.tileIdx) 2f else 1f),
+                                if (tileIdx == targetOverlay.tileIdx) Color.rgb(255, 42, 133) else Color.rgb(80, 140, 130),
+                            )
+                        }
+                        setOnClickListener {
+                            val ok = visionPipeline.bindTileSkinFromTap(targetOverlay, tileIdx)
+                            if (ok) {
+                                showBanner(
+                                    "已校准为「${MultiRuleMahjongBrain.TILE_NAMES[tileIdx]}」· 自定义 ${visionPipeline.calibratedTemplateCount()}/34",
+                                    durationMs = 2400L,
+                                )
+                            }
+                            dialogRef?.dismiss()
+                        }
+                    }
+                    row.addView(
+                        b,
+                        LinearLayout.LayoutParams(0, dp(34f), 1f).apply {
+                            marginEnd = dp(3f)
+                            bottomMargin = dp(4f)
+                        },
+                    )
+                }
+                rowsWrap.addView(row)
+            }
+            scroll.addView(rowsWrap)
+            container.addView(scroll)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(container)
+            .setNeutralButton("恢复默认模板") { _, _ ->
+                visionPipeline.resetSkinTemplates()
+                showBanner("已清除全部自定义皮肤，恢复内置 34 张渲染模板", isWarning = true, durationMs = 2200L)
+            }
+            .setNegativeButton("关闭", null)
+            .create()
+        dialogRef = dialog
+        dialog.show()
+    }
+
     private fun glassPanel(bgAlpha: Int, strokeColor: Int, radiusDp: Float): GradientDrawable =
         GradientDrawable().apply {
             setColor(Color.argb(bgAlpha, 6, 12, 22))
             cornerRadius = dpf(radiusDp)
             setStroke(dp(1f), strokeColor)
+        }
+
+    private fun badgeBg(fill: Int, stroke: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dpf(10f)
+            setStroke(dp(1f), stroke)
         }
 
     private fun createMiniToggle(label: String, active: Boolean, onClick: (Button) -> Unit): Button =
@@ -608,13 +718,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun tileGlyphColor(idx: Int): Int = when (idx) {
-        in 0..8 -> Color.rgb(194, 24, 34)      // 万：朱砂红
-        in 9..17 -> Color.rgb(22, 92, 188)     // 筒：青花蓝
-        in 18..26 -> Color.rgb(18, 138, 72)    // 条：翡翠绿
-        31 -> Color.rgb(212, 20, 32)           // 红中
-        32 -> Color.rgb(14, 148, 66)           // 发财
-        33 -> Color.rgb(86, 102, 128)          // 白板
-        else -> Color.rgb(32, 38, 48)          // 风牌：墨黑
+        in 0..8 -> Color.rgb(194, 24, 34)
+        in 9..17 -> Color.rgb(22, 92, 188)
+        in 18..26 -> Color.rgb(18, 138, 72)
+        31 -> Color.rgb(212, 20, 32)
+        32 -> Color.rgb(14, 148, 66)
+        33 -> Color.rgb(86, 102, 128)
+        else -> Color.rgb(32, 38, 48)
     }
 
     private fun startCamera() {
@@ -656,17 +766,25 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         overlayView.updateFrame(packet)
 
         when {
-            packet.isOccluded -> {
-                airGapBadge.text = "● 遮挡冻结"
-                airGapBadge.setTextColor(Color.rgb(255, 110, 132))
-            }
             packet.isDemoMode -> {
                 airGapBadge.text = "● 演示 · 0联网"
                 airGapBadge.setTextColor(Color.rgb(255, 198, 62))
+                airGapBadge.background = badgeBg(Color.argb(72, 150, 100, 12), Color.argb(180, 255, 198, 62))
+            }
+            packet.isOccluded -> {
+                airGapBadge.text = "● 移动防抖"
+                airGapBadge.setTextColor(Color.rgb(255, 198, 62))
+                airGapBadge.background = badgeBg(Color.argb(72, 150, 100, 12), Color.argb(180, 255, 198, 62))
+            }
+            packet.handSlotCount >= 4 -> {
+                airGapBadge.text = "● 已锁定 ${packet.handSlotCount} 张 · 0联网"
+                airGapBadge.setTextColor(Color.rgb(52, 255, 178))
+                airGapBadge.background = badgeBg(Color.argb(70, 12, 160, 108), Color.argb(180, 52, 255, 178))
             }
             else -> {
-                airGapBadge.text = "● 物理隔离 · 0联网"
-                airGapBadge.setTextColor(Color.rgb(52, 255, 178))
+                airGapBadge.text = "● 寻屏中 · 对准麻将"
+                airGapBadge.setTextColor(Color.rgb(0, 240, 255))
+                airGapBadge.background = badgeBg(Color.argb(66, 0, 120, 150), Color.argb(175, 0, 240, 255))
             }
         }
 
@@ -674,7 +792,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val seenCount = packet.advice?.totalSeen ?: brain.totalSeenCount()
         telemetryText.text = String.format(
             Locale.US,
-            "  权重 %s · 记牌 %d · 皮肤 %d/34 · %.1fFPS · %.1fms",
+            "  权重 %s · 记牌 %d · 校准 %d/34 · %.1fFPS · %.1fms",
             kbText,
             seenCount,
             packet.calibratedCount,
@@ -683,9 +801,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         )
 
         val adv = packet.advice
-        if (adv != null && !packet.isOccluded) {
+        if (adv != null) {
             updateDecisionCard(adv)
-            speakDiscard(adv.recommendedTile, adv.tileName, force = false)
+            if (!packet.isOccluded) {
+                speakDiscard(adv.recommendedTile, adv.tileName, force = false)
+            }
         }
     }
 
