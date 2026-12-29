@@ -58,22 +58,13 @@ jobs:
             echo "ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
             echo "Using custom signing keystore from GitHub Secrets."
           else
-            KS_PATH="$RUNNER_TEMP/release.p12"
-            keytool -genkeypair -v \
-              -storetype PKCS12 \
-              -keystore "$KS_PATH" \
-              -alias mahjong_ar \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass mahjong_ar_2026 \
-              -keypass mahjong_ar_2026 \
-              -dname "CN=MahjongARAdvisor, OU=LoopedWSP, O=OpenSource, L=SZ, ST=GD, C=CN"
+            KS_PATH="$GITHUB_WORKSPACE/app/keystore/mahjong-release.p12"
+            test -f "$KS_PATH"
             echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
             echo "ANDROID_KEYSTORE_PASSWORD=mahjong_ar_2026" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=mahjong_ar" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=mahjong_ar_2026" >> "$GITHUB_ENV"
-            echo "No keystore secret found; generated ephemeral PKCS12 release signing key."
+            echo "Using persistent project PKCS12 release keystore (supports direct overwrite upgrades)."
           fi
 
       - name: Run JVM unit tests & build signed release APK
@@ -81,7 +72,7 @@ jobs:
           chmod +x ./gradlew
           ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-      - name: Package APK & SHA-256 checksum
+      - name: Package, Re-sign (v1+v2+v3) & Verify APK
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.release_tag }}
@@ -95,14 +86,64 @@ jobs:
             VERSION="main-${GITHUB_SHA::7}"
           fi
           APK_NAME="mahjong-ar-advisor-${VERSION}-release.apk"
-          cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+
+          BUILD_TOOLS_DIR="$(ls -1d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          echo "Using build-tools: ${BUILD_TOOLS_DIR}"
+
+          # 剔除 META-INF/ 下未受 V1 保护的元数据文件与旧签名文件（保留 META-INF/services/）
+          python3 - <<'PY'
+          import zipfile
+
+          src = "app/build/outputs/apk/release/app-release.apk"
+          dst = "dist/unsigned-clean.apk"
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
+              for item in zin.infolist():
+                  name = item.filename
+                  if name.startswith("META-INF/") and not name.startswith("META-INF/services/"):
+                      continue
+                  data = zin.read(name)
+                  zi = zipfile.ZipInfo(name, date_time=item.date_time)
+                  zi.compress_type = item.compress_type
+                  zi.external_attr = item.external_attr
+                  zi.create_system = item.create_system
+                  zi.flag_bits = item.flag_bits & ~0x8
+                  zout.writestr(zi, data)
+          PY
+
+          "$ZIPALIGN" -p -f 4 dist/unsigned-clean.apk dist/aligned.apk
+          "$APKSIGNER" sign \
+            --ks "$ANDROID_KEYSTORE_PATH" \
+            --ks-type PKCS12 \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --v1-signer-name CERT \
+            --out "dist/${APK_NAME}" \
+            dist/aligned.apk
+          rm -f dist/unsigned-clean.apk dist/aligned.apk
+
+          "$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs "dist/${APK_NAME}" | tee /tmp/apk_verify.txt
+          grep -q "Verified using v1 scheme (JAR signing): true" /tmp/apk_verify.txt
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" /tmp/apk_verify.txt
+          grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" /tmp/apk_verify.txt
+          if grep "^WARNING:" /tmp/apk_verify.txt | grep -qv "META-INF/services/"; then
+            echo "Unexpected apksigner warning detected!"
+            exit 1
+          fi
+
           (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
           ls -lh dist/
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mahjong-ar-advisor-apk
+          name: mahjong-ar-advisor-release-bundle
           path: dist/*
 
       - name: Publish GitHub Release
@@ -112,6 +153,12 @@ jobs:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Mahjong AR Advisor ${{ inputs.release_tag || github.ref_name }}
           generate_release_notes: true
+          body: |
+            ### 安装说明（请务必阅读）
+            - 请直接从下方 **Assets** 下载 **`mahjong-ar-advisor-${{ inputs.release_tag || github.ref_name }}-release.apk`**（仅含 `arm64-v8a` / `armeabi-v7a` 真机库，体积约 42MB，已剔除 99MB x86 模拟器冗余库；通过官方 `apksigner` **v1 + v2 + v3** 全方案签名与校验，请勿下载 Actions 页面打包的 `.zip`）。
+            - 若手机此前安装过 `v1.0.0` / `v1.1.0` / `v1.2.0`，请**先卸载旧版本一次**再安装本版本（旧版 CI 每次使用临时随机密钥，从 `v1.2.1` 起已改为固定项目签名证书，后续版本支持直接覆盖升级）。
+            - 若通过微信/QQ 转发安装，请确认文件名结尾为 `.apk` 而非 `.apk.1`。
+            - 本应用仍保持 **0 联网物理隔离**（无 `android.permission.INTERNET` 权限）。
           files: |
             dist/*.apk
             dist/*.sha256

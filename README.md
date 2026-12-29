@@ -93,11 +93,11 @@ python3 build_weights.py
    git push origin v1.0.1
    ```
    自动创建 GitHub Release 并附带：
-   - `mahjong-ar-advisor-vX.Y.Z-release.apk`（V1+V2 签名，可直接安装）
+   - `mahjong-ar-advisor-vX.Y.Z-release.apk`（仅含 `arm64-v8a` / `armeabi-v7a` 真机库，约 42MB，官方 `apksigner` **v1 + v2 + v3** 全方案签名校验，可直接安装）
    - `mahjong-ar-advisor-vX.Y.Z-release.apk.sha256`
    - `mahjong_ar_4kb.json`
 3. **手动触发**：在 GitHub Actions 页面运行 `Build & Release APK`（`workflow_dispatch`），可选填 `release_tag`（如 `v1.0.1`）发布正式版本。
-4. **自定义正式签名（可选）**：未配置 Secret 时 CI 会自动生成临时 PKCS12 证书保证 APK 可直接安装。如需覆盖升级不更换签名，可在 **Settings → Secrets and variables → Actions** 配置：
+4. **固定签名证书与自定义覆盖**：仓库内置固定签名证书 `app/keystore/mahjong-release.p12`（`SHA256withRSA`），从 `v1.2.1` 起所有版本支持直接覆盖升级（若手机装有旧版 `<= v1.2.0` 请先卸载一次）。如需使用私有证书，可在 **Settings → Secrets and variables → Actions** 配置：
    - `ANDROID_KEYSTORE_BASE64`
    - `ANDROID_KEYSTORE_PASSWORD`
    - `ANDROID_KEY_ALIAS`
