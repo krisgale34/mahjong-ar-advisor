@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">麻将AR军师·物理隔离</string>
+    <string name="camera_permission_rationale">请授予相机权限，以使用后置摄像头拍摄另一台手机屏幕并运行本地离线 AR 推演。</string>
+</resources>
