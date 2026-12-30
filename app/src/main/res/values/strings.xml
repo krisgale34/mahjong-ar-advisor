@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">麻将AR军师·物理隔离</string>
-    <string name="camera_permission_rationale">请授予相机权限，以使用后置摄像头拍摄另一台手机屏幕并运行本地离线 AR 推演。</string>
+    <string name="app_name">麻将军师·同机控制</string>
+    <string name="accessibility_service_label">麻将军师·同机识屏与代打</string>
+    <string name="accessibility_service_desc">用于本地离线截取麻将画面并执行上滑/双击出牌手势，零联网零上传。</string>
 </resources>

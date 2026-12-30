@@ -154,11 +154,11 @@ jobs:
           name: Mahjong AR Advisor ${{ inputs.release_tag || github.ref_name }}
           generate_release_notes: true
           body: |
-            ### 安装说明（请务必阅读）
-            - 请直接从下方 **Assets** 下载 **`mahjong-ar-advisor-${{ inputs.release_tag || github.ref_name }}-release.apk`**（仅含 `arm64-v8a` / `armeabi-v7a` 真机库，体积约 42MB，已剔除 99MB x86 模拟器冗余库；通过官方 `apksigner` **v1 + v2 + v3** 全方案签名与校验，请勿下载 Actions 页面打包的 `.zip`）。
-            - 若手机此前安装过 `v1.0.0` / `v1.1.0` / `v1.2.0`，请**先卸载旧版本一次**再安装本版本（旧版 CI 每次使用临时随机密钥，从 `v1.2.1` 起已改为固定项目签名证书，后续版本支持直接覆盖升级）。
-            - 若通过微信/QQ 转发安装，请确认文件名结尾为 `.apk` 而非 `.apk.1`。
-            - 本应用仍保持 **0 联网物理隔离**（无 `android.permission.INTERNET` 权限）。
+            ### 安装说明（v2.0.0 同机无损控制版）
+            - 请直接从下方 **Assets** 下载 **`mahjong-ar-advisor-${{ inputs.release_tag || github.ref_name }}-release.apk`**（已移除 CameraX 与 OpenCV 冗余库，精简至 **约 4.5MB** 全架构通用包，支持真机/平板/模拟器；通过官方 `apksigner` **v1 + v2 + v3** 全方案签名与校验，请勿下载 Actions 页面打包的 `.zip`）。
+            - 使用方式：在**同一台手机**上开启「悬浮窗」+「无障碍控制与免弹窗截屏」（或可选开启 MediaProjection 5 FPS 录屏流），先进入 App 内置「横屏沙盒自测」验证悬浮框与上滑/双击代打，再切入《腾讯欢乐麻将》。
+            - 升级说明：本版本与 `v1.2.1` 使用**同一固定签名证书**，`v1.2.1` 可直接覆盖升级；若装有 `<= v1.2.0` 请先卸载旧版本一次。
+            - 本应用仍保持 **0 联网隔离**（无 `android.permission.INTERNET` 权限）。
           files: |
             dist/*.apk
             dist/*.sha256

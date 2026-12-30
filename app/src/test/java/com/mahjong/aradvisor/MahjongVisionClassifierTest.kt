@@ -122,4 +122,56 @@ class MahjongVisionClassifierTest {
         assertEquals(1034f, split[13].x, 0.5f)
         assertEquals(70f, split[13].w, 0.5f)
     }
+
+    @Test
+    fun classifiesWuWanVariantWithInjectedRenderer() {
+        val wuSeen = mutableListOf<String>()
+        val customClassifier = MahjongTileClassifier(
+            prefs = null,
+            glyphRenderer = { top, bot, topCol, botCol ->
+                if (top == "伍" && bot != null) {
+                    wuSeen.add(bot)
+                    MahjongTileClassifier.renderFallbackWan(4, topCol, botCol)
+                } else {
+                    null
+                }
+            },
+        )
+        assertTrue("Expected 伍萬/伍万 variant registration", wuSeen.contains("萬") && wuSeen.contains("万"))
+        val sample = MahjongTileClassifier.renderFallbackWan(4, 0xFF1F2329.toInt(), 0xFFB81A24.toInt())
+        val desc = customClassifier.extractDescriptor(sample)
+        assertNotNull(desc)
+        assertEquals(4, customClassifier.classify(desc!!).tileIdx)
+    }
+
+    @Test
+    fun detectsRiverTilesWithoutOpenCv() {
+        val w = 640
+        val h = 360
+        val rgb = ByteArray(w * h * 3)
+        // 填充青绿色麻将桌布
+        for (i in 0 until w * h) {
+            rgb[i * 3] = 18
+            rgb[i * 3 + 1] = 108
+            rgb[i * 3 + 2] = 94
+        }
+        // 在中央牌河 ROI 内放置 3 张独立象牙白弃牌（30×40）
+        val xs = intArrayOf(210, 260, 310)
+        val y0 = 150
+        for (x0 in xs) {
+            for (y in y0 until y0 + 38) {
+                for (x in x0 until x0 + 28) {
+                    val o = (y * w + x) * 3
+                    rgb[o] = 236.toByte()
+                    rgb[o + 1] = 233.toByte()
+                    rgb[o + 2] = 226.toByte()
+                }
+            }
+        }
+        val boxes = MahjongTileClassifier.detectRiverBoxesFromRgb(rgb, w, h, handRowTopY = 290, isBgr = false)
+        assertEquals(3, boxes.size)
+        assertEquals(210f, boxes[0].x, 4f)
+        assertEquals(260f, boxes[1].x, 4f)
+        assertEquals(310f, boxes[2].x, 4f)
+    }
 }

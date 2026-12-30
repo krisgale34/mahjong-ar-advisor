@@ -1,842 +1,805 @@
 package com.mahjong.aradvisor
 
 import android.Manifest
-import android.app.AlertDialog
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
-import android.speech.tts.TextToSpeech
-import android.util.Size
+import android.provider.Settings
+import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
-import android.widget.Button
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import org.opencv.android.OpenCVLoader
-import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
- * 生产级双机物理隔离麻将 AR 军师主界面（v1.2.0）。
- *
- * 新增实拍体验：
- *  - 移除阻塞屏幕的红色遮挡弹窗，顶部状态徽标动态反映「已锁定 X 张手牌 / 移动防抖 / 寻屏中」。
- *  - 点击取景画面中任意已识别牌面小框，或点击「皮肤校准」，弹出 34 牌网格选择器，
- *    点击真实牌面即可 1 秒绑定自定义皮肤并永久本地缓存（0 联网）。
+ * 同机控制中心 + 横屏实测沙盒（v2.0.0）：
+ *  - 一键检查并引导开启「悬浮窗」「无障碍截屏与代打」「MediaProjection 高速流（可选）」；
+ *  - 实时切换 6 套腾讯欢乐麻将规则、出牌手势（上滑/双击）、自动代打延迟、牌面标签与语音播报；
+ *  - 内置 14 张仿真腾讯风格手牌沙盒（支持上滑/双击消牌并自动补摸），可直接实测悬浮识牌与自动代打！
  */
-class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+class MainActivity : AppCompatActivity() {
 
-    private lateinit var previewView: PreviewView
-    private lateinit var overlayView: AROverlayView
-    private lateinit var airGapBadge: TextView
-    private lateinit var telemetryText: TextView
-    private lateinit var radarToggleBtn: Button
-    private lateinit var demoToggleBtn: Button
+    private lateinit var controller: OnDeviceAdvisorController
+    private val dp: Float get() = resources.displayMetrics.density
 
-    private lateinit var decisionCard: LinearLayout
-    private lateinit var heroTileFace: TextView
-    private lateinit var heroActionText: TextView
-    private lateinit var heroMetaText: TextView
-    private lateinit var heroCandidatesText: TextView
+    private var overlayStatusTv: TextView? = null
+    private var a11yStatusTv: TextView? = null
+    private var captureStatusTv: TextView? = null
+    private var launchBtn: TextView? = null
+    private var calibInfoTv: TextView? = null
+    private var sandboxBtn: TextView? = null
+    private var ruleChips = ArrayList<TextView>()
+    private var gestureChips = ArrayList<TextView>()
+    private var delayChips = ArrayList<TextView>()
+    private var labelToggleBtn: TextView? = null
+    private var ttsToggleBtn: TextView? = null
+    private var sandboxView: SandboxMahjongHandView? = null
+    private var sandboxPresetIdx = 0
+    private var sandboxOnlyMode = false
+    private var normalDashboardScroll: ScrollView? = null
+    private var landscapeSandboxContainer: LinearLayout? = null
+    private var rootFrame: LinearLayout? = null
 
-    private lateinit var inlineBanner: TextView
-    private lateinit var voiceButton: Button
-    private lateinit var cornerModeButton: Button
-    private lateinit var aspectButton: Button
-    private lateinit var resetCornersButton: Button
-    private lateinit var calibButton: Button
-    private val ruleButtons = ArrayList<Button>()
-
-    private lateinit var brain: MultiRuleMahjongBrain
-    private lateinit var visionPipeline: ScreenARVisionPipeline
-    private lateinit var cameraExecutor: ExecutorService
-
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private val hideBannerRunnable = Runnable {
-        inlineBanner.animate().alpha(0f).setDuration(260L).withEndAction {
-            inlineBanner.visibility = View.GONE
-        }.start()
-    }
-
-    private var tts: TextToSpeech? = null
-    private var ttsReady: Boolean = false
-    private var voiceEnabled: Boolean = true
-    private var lastSpokenTile: Int = -1
-    private var lastSpeakTimeMs: Long = 0L
-
-    private val density by lazy { resources.displayMetrics.density }
-    private fun dp(v: Float): Int = (v * density).toInt()
-    private fun dpf(v: Float): Float = v * density
-
-    private val requestCameraPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) {
-                startCamera()
+    private val screenCaptureLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                val intent = ScreenCaptureService.buildStartIntent(this, result.resultCode, result.data!!)
+                ContextCompat.startForegroundService(this, intent)
+                Toast.makeText(this, "已启动 5 FPS 高速无损录屏流", Toast.LENGTH_SHORT).show()
+                syncUiState()
             } else {
-                showBanner(getString(R.string.camera_permission_rationale), isWarning = true, durationMs = 5000L)
+                Toast.makeText(this, "已取消录屏授权，仍可使用无障碍免弹窗截屏", Toast.LENGTH_SHORT).show()
             }
+        }
+
+    private val notifPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+            launchMediaProjectionPrompt()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        hideSystemBars()
-
-        val openCvOk = OpenCVLoader.initLocal()
-        brain = MultiRuleMahjongBrain.loadFromAssets(this)
-        cameraExecutor = Executors.newSingleThreadExecutor()
-        tts = TextToSpeech(this, this)
-
-        buildHudLayout()
-
-        if (!openCvOk) {
-            showBanner("OpenCV 本地视觉库初始化失败", isWarning = true, durationMs = 5000L)
-        }
-
-        visionPipeline = ScreenARVisionPipeline(this, brain) { packet ->
-            runOnUiThread { onVisionFrame(packet) }
-        }
-        overlayView.onCornerDragged = { cornerIdx, normX, normY ->
-            visionPipeline.updateManualCorner(cornerIdx, normX, normY)
-            cornerModeButton.text = "微调中"
-            resetCornersButton.visibility = View.VISIBLE
-        }
-        overlayView.onDetectedTileTapped = { overlay ->
-            showTileCalibrationPicker(overlay)
-        }
-
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            startCamera()
-        } else {
-            requestCameraPermission.launch(Manifest.permission.CAMERA)
-        }
+        controller = OnDeviceAdvisorController.get(this)
+        buildLayout()
+        controller.setUiSyncListener { runOnUiThread { syncUiState() } }
+        syncUiState()
     }
 
-    private fun hideSystemBars() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.hide(WindowInsetsCompat.Type.systemBars())
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-    }
-
-    private fun buildHudLayout() {
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#FF050A12"))
-        }
-
-        // 1. CameraX 预览视图
-        previewView = PreviewView(this).apply {
-            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-        }
-        root.addView(
-            previewView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-
-        // 2. 60/120 FPS AR 覆盖层
-        overlayView = AROverlayView(this)
-        root.addView(
-            overlayView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-
-        // 3. 顶部玻璃态指挥栏
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
-            background = glassPanel(bgAlpha = 196, strokeColor = Color.argb(135, 0, 240, 255), radiusDp = 12f)
-        }
-
-        val statusRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        airGapBadge = TextView(this).apply {
-            text = "● 寻屏中 · 0联网"
-            textSize = 10.5f
-            setTextColor(Color.rgb(0, 240, 255))
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(8f), dp(2f), dp(8f), dp(2f))
-            background = badgeBg(Color.argb(70, 0, 120, 150), Color.argb(180, 0, 240, 255))
-        }
-        statusRow.addView(airGapBadge)
-
-        val kbText = String.format(Locale.US, "%.1fKB", brain.modelSizeBytes / 1024f)
-        telemetryText = TextView(this).apply {
-            text = "  权重 $kbText (${brain.totalFloatParams}F) · 已记 0 张 · -- FPS"
-            setTextColor(Color.rgb(212, 234, 248))
-            textSize = 11f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            maxLines = 1
-        }
-        statusRow.addView(
-            telemetryText,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-        )
-
-        radarToggleBtn = createMiniToggle("雷达: 开", active = true) { btn ->
-            val next = !overlayView.isRadarVisible()
-            overlayView.setRadarVisible(next)
-            styleMiniToggle(btn, if (next) "雷达: 开" else "雷达: 关", next)
-        }
-        statusRow.addView(
-            radarToggleBtn,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f)).apply {
-                marginEnd = dp(6f)
-            },
-        )
-
-        demoToggleBtn = createMiniToggle("演示残局", active = false) { btn ->
-            val label = visionPipeline.cycleDemoScenario()
-            if (label != null) {
-                styleMiniToggle(btn, "演示中 · 切下局", true)
-                updateRuleChipStyles(brain.currentMode)
-                val adv = visionPipeline.reevaluateCurrentHand()
-                if (adv != null) {
-                    updateDecisionCard(adv)
-                    speakDiscard(adv.recommendedTile, adv.tileName, force = true)
-                }
-                showBanner("已加载演示：$label（可点击顶部规则热切换）", durationMs = 2800L)
-            } else {
-                styleMiniToggle(btn, "演示残局", false)
-                decisionCard.visibility = View.GONE
-                lastSpokenTile = -1
-                showBanner("已退出残局演示，切回实拍识别模式", durationMs = 2200L)
-            }
-        }
-        statusRow.addView(
-            demoToggleBtn,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24f)),
-        )
-        topBar.addView(statusRow)
-
-        val ruleScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            setPadding(0, dp(6f), 0, 0)
-        }
-        val ruleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        ruleButtons.clear()
-        val ruleLabels = arrayOf(
-            "大众/国标",
-            "血战到底 · 定缺",
-            "血流成河 · 清一色",
-            "二人雀神 · 64张",
-            "红中赖子",
-            "广东推倒胡",
-        )
-        for (idx in ruleLabels.indices) {
-            val btn = Button(this).apply {
-                text = ruleLabels[idx]
-                textSize = 11f
-                isAllCaps = false
-                minHeight = 0; minimumHeight = 0
-                minWidth = 0; minimumWidth = 0
-                setPadding(dp(11f), dp(2f), dp(11f), dp(2f))
-                setOnClickListener {
-                    it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    switchRuleHot(idx)
-                }
-            }
-            ruleButtons.add(btn)
-            ruleRow.addView(
-                btn,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28f)).apply {
-                    marginEnd = dp(6f)
-                },
-            )
-        }
-        updateRuleChipStyles(0)
-        ruleScroll.addView(ruleRow)
-        topBar.addView(ruleScroll)
-
-        root.addView(
-            topBar,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP,
-            ).apply {
-                setMargins(dp(10f), dp(8f), dp(10f), 0)
-            },
-        )
-
-        // 4. 右上角战术决策 Hero 卡片
-        decisionCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(10f), dp(8f), dp(12f), dp(8f))
-            background = glassPanel(bgAlpha = 212, strokeColor = Color.argb(190, 255, 42, 133), radiusDp = 12f)
-        }
-
-        val heroTop = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        heroTileFace = TextView(this).apply {
-            text = "七万"
-            textSize = 13.5f
-            gravity = Gravity.CENTER
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(Color.rgb(190, 24, 34))
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(250, 248, 240))
-                cornerRadius = dpf(6f)
-                setStroke(dp(1.8f), Color.rgb(42, 152, 114))
-            }
-        }
-        heroTop.addView(heroTileFace, LinearLayout.LayoutParams(dp(36f), dp(46f)).apply {
-            marginEnd = dp(10f)
-        })
-
-        val heroRight = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        heroActionText = TextView(this).apply {
-            text = "推荐打 --"
-            textSize = 18f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(Color.rgb(0, 255, 224))
-        }
-        heroMetaText = TextView(this).apply {
-            text = "余 - 张 · 推理 --μs"
-            textSize = 10.5f
-            setTextColor(Color.rgb(210, 228, 242))
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-        }
-        heroRight.addView(heroActionText)
-        heroRight.addView(heroMetaText)
-        heroTop.addView(heroRight)
-        decisionCard.addView(heroTop)
-
-        heroCandidatesText = TextView(this).apply {
-            text = "#1 --  |  #2 --  |  #3 --"
-            textSize = 9.5f
-            setTextColor(Color.rgb(176, 212, 232))
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(0, dp(5f), 0, 0)
-        }
-        decisionCard.addView(heroCandidatesText)
-
-        root.addView(
-            decisionCard,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END,
-            ).apply {
-                setMargins(0, dp(88f), dp(10f), 0)
-            },
-        )
-
-        // 5. 居中非侵入式提示胶囊
-        inlineBanner = TextView(this).apply {
-            visibility = View.GONE
-            alpha = 0f
-            textSize = 11.5f
-            setTextColor(Color.WHITE)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
-            background = glassPanel(bgAlpha = 230, strokeColor = Color.argb(180, 0, 240, 255), radiusDp = 16f)
-        }
-        root.addView(
-            inlineBanner,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-            ).apply {
-                setMargins(0, dp(86f), 0, 0)
-            },
-        )
-
-        // 6. 左下精简控制坞
-        val dock = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(7f), dp(5f), dp(7f), dp(5f))
-            background = glassPanel(bgAlpha = 196, strokeColor = Color.argb(120, 255, 42, 133), radiusDp = 12f)
-        }
-
-        voiceButton = createActionButton("语音: 开", accent = true) {
-            voiceEnabled = !voiceEnabled
-            voiceButton.text = if (voiceEnabled) "语音: 开" else "语音: 关"
-            updateActionButtonStyle(voiceButton, voiceEnabled)
-            showBanner(if (voiceEnabled) "已开启离线语音播报" else "已静音语音播报", durationMs = 1500L)
-        }
-        dock.addView(voiceButton, actionLp())
-
-        cornerModeButton = createActionButton("锁屏: 自动") {
-            val nextManual = !visionPipeline.isManualMode()
-            visionPipeline.setManualMode(nextManual)
-            overlayView.setCornerHandlesVisible(nextManual)
-            cornerModeButton.text = if (nextManual) "微调中" else "锁屏: 自动"
-            updateActionButtonStyle(cornerModeButton, nextManual, warm = true)
-            resetCornersButton.visibility = if (nextManual) View.VISIBLE else View.GONE
-            showBanner(
-                if (nextManual) "拖拽 4 个圆点对齐手机 A 屏幕；平时推荐自动追踪"
-                else "已切回自动识别（圆角屏幕凸包追踪 + 动态手牌分割）",
-                durationMs = 2600L,
-            )
-        }
-        dock.addView(cornerModeButton, actionLp())
-
-        aspectButton = createActionButton("16:9 标准") {
-            val preset = visionPipeline.toggleAspectPreset()
-            aspectButton.text = preset.label
-            showBanner("已切换回退槽位比例为「${preset.label}」", durationMs = 1800L)
-        }
-        dock.addView(aspectButton, actionLp())
-
-        resetCornersButton = createActionButton("归位") {
-            visionPipeline.resetCornersToDefault()
-            showBanner("已重置四角锚点至默认全画幅", durationMs = 1600L)
-        }.apply { visibility = View.GONE }
-        dock.addView(resetCornersButton, actionLp())
-
-        calibButton = createActionButton("皮肤校准") {
-            showTileCalibrationPicker(null)
-        }.apply {
-            setOnLongClickListener {
-                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                visionPipeline.resetSkinTemplates()
-                showBanner("已清除自定义校准，恢复内置 34 张渲染模板", isWarning = true, durationMs = 2200L)
-                true
-            }
-        }
-        dock.addView(calibButton, actionLp())
-
-        val resetBtn = createActionButton("新局重置") {
-            brain.resetGame()
-            visionPipeline.resetRoundTracking()
-            lastSpokenTile = -1
-            decisionCard.visibility = View.GONE
-            showBanner("已清空跨帧记牌记忆 H_state，开启新对局", durationMs = 2000L)
-        }
-        dock.addView(resetBtn, actionLp(isLast = true))
-
-        root.addView(
-            dock,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.START,
-            ).apply {
-                setMargins(dp(10f), 0, 0, dp(10f))
-            },
-        )
-
-        setContentView(root)
-    }
-
-    /**
-     * 34 张牌快速校准弹窗：
-     *  - 若用户点击画面中某张已识别牌的小框触发（targetOverlay != null），点击实际牌面即可 1 秒永久绑定该皮肤。
-     *  - 若点击底部「皮肤校准」触发（targetOverlay == null），提供清晰指引及一键重置模板入口。
-     */
-    private fun showTileCalibrationPicker(targetOverlay: ScreenARVisionPipeline.DetectedSlotOverlay?) {
-        val currentName = if (targetOverlay != null) {
-            MultiRuleMahjongBrain.TILE_NAMES[targetOverlay.tileIdx]
-        } else {
-            null
-        }
-        val title = if (targetOverlay?.descriptor != null) {
-            "点选实际牌面以永久校准（当前识别为：$currentName）"
-        } else {
-            "皮肤快速校准（已自定义 ${visionPipeline.calibratedTemplateCount()}/34 张）"
-        }
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
-            setBackgroundColor(Color.rgb(10, 18, 32))
-        }
-
-        val hint = TextView(this).apply {
-            text = if (targetOverlay?.descriptor != null) {
-                "点击下方正确的牌面按钮，即可将该牌面特征永久写入本地缓存："
-            } else {
-                "直接点击摄像头画面中任意一张已识别手牌底部的小标签（如 3万、7筒），即可 1 秒精准校准该皮肤。"
-            }
-            setTextColor(Color.rgb(192, 224, 240))
-            textSize = 11.5f
-            setPadding(0, 0, 0, dp(8f))
-        }
-        container.addView(hint)
-
-        var dialogRef: AlertDialog? = null
-
-        if (targetOverlay?.descriptor != null) {
-            val scroll = ScrollView(this)
-            val rowsWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            val rowDefs = arrayOf(
-                0..8,
-                9..17,
-                18..26,
-                27..33,
-            )
-            for (range in rowDefs) {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                for (tileIdx in range) {
-                    val b = Button(this).apply {
-                        text = MultiRuleMahjongBrain.TILE_SHORT[tileIdx]
-                        textSize = 10.5f
-                        isAllCaps = false
-                        minHeight = 0; minimumHeight = 0
-                        minWidth = 0; minimumWidth = 0
-                        setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
-                        setTextColor(tileGlyphColor(tileIdx))
-                        background = GradientDrawable().apply {
-                            setColor(Color.rgb(248, 244, 234))
-                            cornerRadius = dpf(5f)
-                            setStroke(
-                                dp(if (tileIdx == targetOverlay.tileIdx) 2f else 1f),
-                                if (tileIdx == targetOverlay.tileIdx) Color.rgb(255, 42, 133) else Color.rgb(80, 140, 130),
-                            )
-                        }
-                        setOnClickListener {
-                            val ok = visionPipeline.bindTileSkinFromTap(targetOverlay, tileIdx)
-                            if (ok) {
-                                showBanner(
-                                    "已校准为「${MultiRuleMahjongBrain.TILE_NAMES[tileIdx]}」· 自定义 ${visionPipeline.calibratedTemplateCount()}/34",
-                                    durationMs = 2400L,
-                                )
-                            }
-                            dialogRef?.dismiss()
-                        }
-                    }
-                    row.addView(
-                        b,
-                        LinearLayout.LayoutParams(0, dp(34f), 1f).apply {
-                            marginEnd = dp(3f)
-                            bottomMargin = dp(4f)
-                        },
-                    )
-                }
-                rowsWrap.addView(row)
-            }
-            scroll.addView(rowsWrap)
-            container.addView(scroll)
-        }
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(container)
-            .setNeutralButton("恢复默认模板") { _, _ ->
-                visionPipeline.resetSkinTemplates()
-                showBanner("已清除全部自定义皮肤，恢复内置 34 张渲染模板", isWarning = true, durationMs = 2200L)
-            }
-            .setNegativeButton("关闭", null)
-            .create()
-        dialogRef = dialog
-        dialog.show()
-    }
-
-    private fun glassPanel(bgAlpha: Int, strokeColor: Int, radiusDp: Float): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(Color.argb(bgAlpha, 6, 12, 22))
-            cornerRadius = dpf(radiusDp)
-            setStroke(dp(1f), strokeColor)
-        }
-
-    private fun badgeBg(fill: Int, stroke: Int): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(fill)
-            cornerRadius = dpf(10f)
-            setStroke(dp(1f), stroke)
-        }
-
-    private fun createMiniToggle(label: String, active: Boolean, onClick: (Button) -> Unit): Button =
-        Button(this).apply {
-            minHeight = 0; minimumHeight = 0
-            minWidth = 0; minimumWidth = 0
-            isAllCaps = false
-            textSize = 10f
-            setPadding(dp(8f), dp(1f), dp(8f), dp(1f))
-            styleMiniToggle(this, label, active)
-            setOnClickListener {
-                it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                onClick(this)
-            }
-        }
-
-    private fun styleMiniToggle(btn: Button, label: String, active: Boolean) {
-        btn.text = label
-        btn.setTextColor(if (active) Color.rgb(6, 12, 22) else Color.rgb(200, 225, 240))
-        btn.background = GradientDrawable().apply {
-            setColor(if (active) Color.rgb(0, 240, 255) else Color.argb(135, 22, 36, 56))
-            cornerRadius = dpf(12f)
-            setStroke(dp(1f), if (active) Color.WHITE else Color.argb(130, 0, 240, 255))
-        }
-    }
-
-    private fun createActionButton(label: String, accent: Boolean = false, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            textSize = 10.5f
-            isAllCaps = false
-            minHeight = 0; minimumHeight = 0
-            minWidth = 0; minimumWidth = 0
-            setPadding(dp(9f), dp(2f), dp(9f), dp(2f))
-            updateActionButtonStyle(this, accent)
-            setOnClickListener {
-                it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                onClick()
-            }
-        }
-
-    private fun updateActionButtonStyle(btn: Button, active: Boolean, warm: Boolean = false) {
-        btn.setTextColor(if (active) Color.rgb(6, 12, 22) else Color.WHITE)
-        val fill = when {
-            active && warm -> Color.rgb(255, 196, 40)
-            active -> Color.rgb(0, 240, 255)
-            else -> Color.argb(205, 18, 32, 52)
-        }
-        val stroke = when {
-            active -> Color.WHITE
-            warm -> Color.argb(170, 255, 196, 40)
-            else -> Color.argb(150, 0, 240, 255)
-        }
-        btn.background = GradientDrawable().apply {
-            setColor(fill)
-            cornerRadius = dpf(8f)
-            setStroke(dp(1f), stroke)
-        }
-    }
-
-    private fun actionLp(isLast: Boolean = false): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)).apply {
-            if (!isLast) marginEnd = dp(5f)
-        }
-
-    private fun showBanner(message: String, isWarning: Boolean = false, durationMs: Long = 2200L) {
-        uiHandler.removeCallbacks(hideBannerRunnable)
-        inlineBanner.text = message
-        inlineBanner.background = glassPanel(
-            bgAlpha = 232,
-            strokeColor = if (isWarning) Color.rgb(255, 92, 128) else Color.rgb(0, 240, 255),
-            radiusDp = 16f,
-        )
-        inlineBanner.visibility = View.VISIBLE
-        inlineBanner.animate().cancel()
-        inlineBanner.animate().alpha(1f).setDuration(140L).start()
-        uiHandler.postDelayed(hideBannerRunnable, durationMs)
-    }
-
-    private fun switchRuleHot(modeIdx: Int) {
-        brain.switchRule(modeIdx)
-        updateRuleChipStyles(modeIdx)
-        val reEval = visionPipeline.reevaluateCurrentHand()
-        if (reEval != null) {
-            updateDecisionCard(reEval)
-            speakDiscard(reEval.recommendedTile, reEval.tileName, force = true)
-        }
-        val modeName = brain.modeNames.getOrElse(modeIdx) { "模式$modeIdx" }
-        showBanner("热切换「$modeName」· 保留 ${brain.totalSeenCount()} 张记牌记忆", durationMs = 2000L)
-    }
-
-    private fun updateRuleChipStyles(activeIdx: Int) {
-        for (i in ruleButtons.indices) {
-            val active = i == activeIdx
-            val btn = ruleButtons[i]
-            btn.setTextColor(if (active) Color.rgb(6, 12, 22) else Color.rgb(210, 232, 245))
-            btn.background = GradientDrawable().apply {
-                setColor(if (active) Color.rgb(0, 240, 255) else Color.argb(168, 16, 28, 46))
-                cornerRadius = dpf(14f)
-                setStroke(dp(1f), if (active) Color.WHITE else Color.argb(120, 0, 240, 255))
-            }
-        }
-    }
-
-    private fun updateDecisionCard(adv: MultiRuleMahjongBrain.AdviceResult) {
-        decisionCard.visibility = View.VISIBLE
-        val tileIdx = adv.recommendedTile
-        heroTileFace.text = formatTileGlyph(tileIdx)
-        heroTileFace.setTextColor(tileGlyphColor(tileIdx))
-        heroActionText.text = "打 ${adv.tileName}"
-        val rem = adv.remainingCounts.getOrElse(tileIdx) { 0 }
-        heroMetaText.text = "余 ${rem} 张 · 脑核 ${adv.inferenceMicros}μs"
-
-        val cands = adv.topCandidates
-        if (cands.isNotEmpty()) {
-            heroCandidatesText.text = buildString {
-                for (i in cands.indices) {
-                    if (i > 0) append("  |  ")
-                    append('#').append(i + 1).append(' ').append(cands[i].tileShort)
-                }
-            }
-        }
-    }
-
-    private fun formatTileGlyph(idx: Int): String = when (idx) {
-        in 0..8 -> "${NUM_CN[idx]}\n万"
-        in 9..17 -> "${NUM_CN[idx - 9]}\n筒"
-        in 18..26 -> "${NUM_CN[idx - 18]}\n条"
-        else -> MultiRuleMahjongBrain.TILE_SHORT[idx]
-    }
-
-    private fun tileGlyphColor(idx: Int): Int = when (idx) {
-        in 0..8 -> Color.rgb(194, 24, 34)
-        in 9..17 -> Color.rgb(22, 92, 188)
-        in 18..26 -> Color.rgb(18, 138, 72)
-        31 -> Color.rgb(212, 20, 32)
-        32 -> Color.rgb(14, 148, 66)
-        33 -> Color.rgb(86, 102, 128)
-        else -> Color.rgb(32, 38, 48)
-    }
-
-    private fun startCamera() {
-        val providerFuture = ProcessCameraProvider.getInstance(this)
-        providerFuture.addListener({
-            val cameraProvider = providerFuture.get()
-            val resolutionSelector = ResolutionSelector.Builder()
-                .setResolutionStrategy(
-                    ResolutionStrategy(
-                        Size(1280, 720),
-                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
-                    ),
-                )
-                .build()
-
-            val preview = Preview.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .build()
-                .also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
-            val analysis = ImageAnalysis.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                .build()
-                .also { it.setAnalyzer(cameraExecutor, visionPipeline) }
-
-            cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(
-                this,
-                CameraSelector.DEFAULT_BACK_CAMERA,
-                preview,
-                analysis,
-            )
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun onVisionFrame(packet: ScreenARVisionPipeline.FramePacket) {
-        overlayView.updateFrame(packet)
-
-        when {
-            packet.isDemoMode -> {
-                airGapBadge.text = "● 演示 · 0联网"
-                airGapBadge.setTextColor(Color.rgb(255, 198, 62))
-                airGapBadge.background = badgeBg(Color.argb(72, 150, 100, 12), Color.argb(180, 255, 198, 62))
-            }
-            packet.isOccluded -> {
-                airGapBadge.text = "● 移动防抖"
-                airGapBadge.setTextColor(Color.rgb(255, 198, 62))
-                airGapBadge.background = badgeBg(Color.argb(72, 150, 100, 12), Color.argb(180, 255, 198, 62))
-            }
-            packet.handSlotCount >= 4 -> {
-                airGapBadge.text = "● 已锁定 ${packet.handSlotCount} 张 · 0联网"
-                airGapBadge.setTextColor(Color.rgb(52, 255, 178))
-                airGapBadge.background = badgeBg(Color.argb(70, 12, 160, 108), Color.argb(180, 52, 255, 178))
-            }
-            else -> {
-                airGapBadge.text = "● 寻屏中 · 对准麻将"
-                airGapBadge.setTextColor(Color.rgb(0, 240, 255))
-                airGapBadge.background = badgeBg(Color.argb(66, 0, 120, 150), Color.argb(175, 0, 240, 255))
-            }
-        }
-
-        val kbText = String.format(Locale.US, "%.1fKB", brain.modelSizeBytes / 1024f)
-        val seenCount = packet.advice?.totalSeen ?: brain.totalSeenCount()
-        telemetryText.text = String.format(
-            Locale.US,
-            "  权重 %s · 记牌 %d · 校准 %d/34 · %.1fFPS · %.1fms",
-            kbText,
-            seenCount,
-            packet.calibratedCount,
-            packet.fps,
-            packet.processTimeMs,
-        )
-
-        val adv = packet.advice
-        if (adv != null) {
-            updateDecisionCard(adv)
-            if (!packet.isOccluded) {
-                speakDiscard(adv.recommendedTile, adv.tileName, force = false)
-            }
-        }
-    }
-
-    private fun speakDiscard(tileIdx: Int, tileName: String, force: Boolean) {
-        if (!voiceEnabled || !ttsReady) return
-        val now = SystemClock.uptimeMillis()
-        if (!force && tileIdx == lastSpokenTile) return
-        if (!force && now - lastSpeakTimeMs < 900L) return
-        lastSpokenTile = tileIdx
-        lastSpeakTimeMs = now
-        tts?.speak("打$tileName", TextToSpeech.QUEUE_FLUSH, null, "mahjong_discard")
-    }
-
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            val res = tts?.setLanguage(Locale.CHINA)
-            ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
-            tts?.setSpeechRate(1.18f)
-        }
+    override fun onResume() {
+        super.onResume()
+        syncUiState()
     }
 
     override fun onDestroy() {
-        uiHandler.removeCallbacks(hideBannerRunnable)
-        cameraExecutor.shutdown()
-        visionPipeline.release()
-        tts?.stop()
-        tts?.shutdown()
+        controller.setUiSyncListener(null)
         super.onDestroy()
     }
 
-    companion object {
-        private val NUM_CN = arrayOf("一", "二", "三", "四", "五", "六", "七", "八", "九")
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateOrientationLayout(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
+    }
+
+    private fun buildLayout() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#070C14"))
+        }
+        rootFrame = root
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (14f * dp).toInt()
+            setPadding(pad, pad, pad, (24f * dp).toInt())
+        }
+
+        // 1. 顶部品牌与物理指标头卡片
+        val header = makeCard(borderColor = Color.rgb(0, 240, 255))
+        header.addView(TextView(this).apply {
+            text = "麻将军师 · 同机无损控制 v2.0.0"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        header.addView(TextView(this).apply {
+            val kb = String.format("%.2f KB", controller.modelSizeBytes() / 1024f)
+            text = "${controller.modelFloatParams()} 参数 ($kb) · 0 联网权限 · 同机无损截屏 + 手势代打"
+            setTextColor(Color.rgb(0, 240, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, (4f * dp).toInt(), 0, (4f * dp).toInt())
+        })
+        header.addView(TextView(this).apply {
+            text = "放弃手机拍屏幕方案，直接安装于游戏同机系统：无反光、无畸变、无 OpenCV 冗余（~3MB 全架构通用包）。"
+            setTextColor(Color.rgb(168, 190, 214))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        })
+        content.addView(header, lpCard())
+
+        // 2. 三项权限/引擎就绪卡片
+        val permCard = makeCard()
+        permCard.addView(makeSectionTitle("一、 权限与无损截屏引擎"))
+
+        val (ovRow, ovStatus) = makePermissionRow(
+            title = "1. 悬浮窗显示（必需）",
+            desc = "用于游戏上方绘制空心外框与拖动控制胶囊（不遮挡牌面像素）",
+            btnLabel = "去授权",
+        ) {
+            if (!Settings.canDrawOverlays(this)) {
+                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                startActivity(intent)
+            } else {
+                Toast.makeText(this, "悬浮窗权限已就绪", Toast.LENGTH_SHORT).show()
+            }
+        }
+        overlayStatusTv = ovStatus
+        permCard.addView(ovRow)
+
+        val (a11yRow, a11yStatus) = makePermissionRow(
+            title = "2. 无障碍控制与免弹窗截屏（推荐）",
+            desc = "Android 11+ 支持免录屏弹窗抓图，同时提供上滑/双击自动代打能力",
+            btnLabel = "去开启",
+        ) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        a11yStatusTv = a11yStatus
+        permCard.addView(a11yRow)
+
+        val (capRow, capStatus) = makePermissionRow(
+            title = "3. MediaProjection 高速录屏流（可选 5 FPS）",
+            desc = "兼容 Android 8–10 或偏好更高抓帧频率时启用",
+            btnLabel = "启用录屏",
+        ) {
+            if (ScreenCaptureService.isStreaming) {
+                startService(ScreenCaptureService.buildStopIntent(this))
+                syncUiState()
+            } else {
+                requestMediaProjection()
+            }
+        }
+        captureStatusTv = capStatus
+        permCard.addView(capRow)
+        content.addView(permCard, lpCard())
+
+        // 3. 启动 / 沙盒主按钮行
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val mainLaunch = TextView(this).apply {
+            text = "启动同机悬浮军师"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundBg(Color.rgb(212, 30, 102), Color.rgb(255, 130, 180), 12f)
+            setPadding(0, (12f * dp).toInt(), 0, (12f * dp).toInt())
+            setOnClickListener {
+                if (controller.isRunning()) {
+                    controller.stopAll()
+                } else {
+                    if (controller.startOverlay()) {
+                        Toast.makeText(this@MainActivity, "悬浮军师已启动，切换至《欢乐麻将》或点击右侧沙盒测试", Toast.LENGTH_LONG).show()
+                    }
+                }
+                syncUiState()
+            }
+        }
+        launchBtn = mainLaunch
+
+        val sandToggle = TextView(this).apply {
+            text = "横屏沙盒自测"
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(0, 240, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundBg(Color.rgb(16, 36, 56), Color.rgb(0, 240, 255), 12f)
+            setPadding((14f * dp).toInt(), (12f * dp).toInt(), (14f * dp).toInt(), (12f * dp).toInt())
+            setOnClickListener { enterLandscapeSandbox() }
+        }
+        sandboxBtn = sandToggle
+
+        actionRow.addView(mainLaunch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        actionRow.addView(
+            sandToggle,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = (10f * dp).toInt()
+            },
+        )
+        content.addView(actionRow, lpCard())
+
+        // 4. 策略与触控参数卡片
+        val cfgCard = makeCard()
+        cfgCard.addView(makeSectionTitle("二、 规则热切换与代打参数"))
+
+        cfgCard.addView(makeSubLabel("腾讯欢乐麻将规则（切换保留已记牌记忆）："))
+        val ruleScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val ruleStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        ruleChips.clear()
+        val names = controller.ruleNames()
+        for (i in names.indices) {
+            val chip = makeSelectChip(names[i]) {
+                controller.setRule(i)
+            }
+            ruleChips.add(chip)
+            ruleStrip.addView(chip, lpChip())
+        }
+        ruleScroll.addView(ruleStrip)
+        cfgCard.addView(ruleScroll)
+
+        cfgCard.addView(makeSubLabel("出牌手势模式："))
+        val gRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        gestureChips.clear()
+        for (gm in ScreenFrameAnalyzer.GestureMode.values()) {
+            val chip = makeSelectChip(gm.label) {
+                controller.setGestureMode(gm)
+            }
+            gestureChips.add(chip)
+            gRow.addView(chip, lpChip())
+        }
+        cfgCard.addView(gRow)
+
+        cfgCard.addView(makeSubLabel("自动代打思考延迟（防误触安全延时）："))
+        val dRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        delayChips.clear()
+        for (ms in longArrayOf(800L, 1200L, 2000L)) {
+            val chip = makeSelectChip("${ms / 1000f}s") {
+                controller.setAutoDelayMs(ms)
+            }
+            delayChips.add(chip)
+            dRow.addView(chip, lpChip())
+        }
+        cfgCard.addView(dRow)
+
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (10f * dp).toInt(), 0, 0)
+        }
+        val lBtn = makeSelectChip("牌面小标签:开") {
+            controller.setShowLabels(!controller.showLabels)
+        }
+        val tBtn = makeSelectChip("语音播报:开") {
+            controller.setTtsEnabled(!controller.ttsEnabled)
+        }
+        val rstBtn = makeSelectChip("重置校准") {
+            controller.resetCalibration()
+        }
+        labelToggleBtn = lBtn
+        ttsToggleBtn = tBtn
+        toggleRow.addView(lBtn, lpChip())
+        toggleRow.addView(tBtn, lpChip())
+        toggleRow.addView(rstBtn, lpChip())
+        cfgCard.addView(toggleRow)
+
+        val cInfo = TextView(this).apply {
+            setTextColor(Color.rgb(150, 174, 202))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, (6f * dp).toInt(), 0, 0)
+        }
+        calibInfoTv = cInfo
+        cfgCard.addView(cInfo)
+        content.addView(cfgCard, lpCard())
+
+        // 5. 内置沙盒说明入口卡片
+        val tipCard = makeCard()
+        tipCard.addView(makeSectionTitle("三、 使用步骤"))
+        tipCard.addView(TextView(this).apply {
+            text = "1）开启「悬浮窗」+「无障碍控制与免弹窗截屏」；\n" +
+                "2）点击「启动同机悬浮军师」后可先点「横屏沙盒自测」，亲眼验证悬浮框锁定与「⚡代打 / 自动:开」上滑消牌；\n" +
+                "3）切入《腾讯欢乐麻将》横屏对局即可全自动无损识牌与手势控制；\n" +
+                "4）若某张特殊皮肤牌识别不准，点击悬浮条「校准」再点该牌即可永久绑定。"
+            setTextColor(Color.rgb(186, 206, 226))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setLineSpacing(4f * dp, 1f)
+        })
+        content.addView(tipCard, lpCard())
+
+        scroll.addView(content)
+        normalDashboardScroll = scroll
+        root.addView(scroll)
+
+        // 横屏全屏仿真麻将沙盒（用于无游戏时直接在本机测试截屏识牌 + 手势代打）
+        val sbContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0A4F4B"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        val sbTopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((14f * dp).toInt(), (56f * dp).toInt(), (14f * dp).toInt(), (6f * dp).toInt())
+        }
+        val sbInfo = TextView(this).apply {
+            text = "仿真《欢乐麻将》横屏牌桌（支持手动或「⚡代打」上滑/双击消牌并自动补摸）"
+            setTextColor(Color.rgb(218, 250, 240))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val nextPresetBtn = makeSelectChip("切换残局") {
+            sandboxPresetIdx = (sandboxPresetIdx + 1) % SandboxMahjongHandView.PRESETS.size
+            sandboxView?.loadPreset(sandboxPresetIdx)
+        }
+        val exitSbBtn = makeSelectChip("退出横屏沙盒") {
+            exitLandscapeSandbox()
+        }
+        sbTopBar.addView(sbInfo)
+        sbTopBar.addView(nextPresetBtn, lpChip())
+        sbTopBar.addView(exitSbBtn, lpChip())
+        sbContainer.addView(sbTopBar)
+
+        val sbView = SandboxMahjongHandView(this) { discardedTile ->
+            Toast.makeText(this, "沙盒已打出：${MultiRuleMahjongBrain.TILE_NAMES[discardedTile]}，已自动补摸新牌", Toast.LENGTH_SHORT).show()
+        }
+        sandboxView = sbView
+        sbContainer.addView(
+            sbView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+        landscapeSandboxContainer = sbContainer
+        root.addView(sbContainer)
+
+        setContentView(root)
+        updateOrientationLayout(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+    }
+
+    private fun enterLandscapeSandbox() {
+        sandboxOnlyMode = true
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        updateOrientationLayout(true)
+        if (!controller.isRunning() && Settings.canDrawOverlays(this)) {
+            controller.startOverlay()
+        }
+    }
+
+    private fun exitLandscapeSandbox() {
+        sandboxOnlyMode = false
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        updateOrientationLayout(false)
+    }
+
+    private fun updateOrientationLayout(isLandscape: Boolean) {
+        val showSandbox = isLandscape || sandboxOnlyMode
+        normalDashboardScroll?.visibility = if (showSandbox) View.GONE else View.VISIBLE
+        landscapeSandboxContainer?.visibility = if (showSandbox) View.VISIBLE else View.GONE
+    }
+
+    private fun requestMediaProjection() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        launchMediaProjectionPrompt()
+    }
+
+    private fun launchMediaProjectionPrompt() {
+        val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+    }
+
+    private fun syncUiState() {
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val hasA11y = MahjongAccessibilityService.isConnected()
+        val hasStream = ScreenCaptureService.isStreaming
+
+        overlayStatusTv?.text = if (hasOverlay) "● 已授权" else "○ 未授权"
+        overlayStatusTv?.setTextColor(if (hasOverlay) Color.rgb(0, 240, 175) else Color.rgb(255, 118, 128))
+
+        a11yStatusTv?.text = if (hasA11y) "● 已连接" else "○ 未开启"
+        a11yStatusTv?.setTextColor(if (hasA11y) Color.rgb(0, 240, 175) else Color.rgb(255, 196, 80))
+
+        captureStatusTv?.text = if (hasStream) "● 5FPS 运行中" else "○ 待启用"
+        captureStatusTv?.setTextColor(if (hasStream) Color.rgb(0, 240, 255) else Color.rgb(160, 182, 206))
+
+        val isRunning = controller.isRunning()
+        launchBtn?.text = if (isRunning) "停止同机悬浮军师" else "启动同机悬浮军师"
+        launchBtn?.background = roundBg(
+            if (isRunning) Color.rgb(52, 66, 88) else Color.rgb(212, 30, 102),
+            if (isRunning) Color.rgb(130, 160, 196) else Color.rgb(255, 130, 180),
+            12f,
+        )
+
+        val curRule = controller.currentRuleIndex()
+        for (i in ruleChips.indices) {
+            styleChip(ruleChips[i], i == curRule)
+        }
+        val gmValues = ScreenFrameAnalyzer.GestureMode.values()
+        for (i in gestureChips.indices) {
+            styleChip(gestureChips[i], gmValues[i] == controller.gestureMode)
+        }
+        val delays = longArrayOf(800L, 1200L, 2000L)
+        for (i in delayChips.indices) {
+            styleChip(delayChips[i], delays[i] == controller.autoDelayMs)
+        }
+        labelToggleBtn?.text = if (controller.showLabels) "牌面小标签:开" else "牌面小标签:关"
+        styleChip(labelToggleBtn, controller.showLabels)
+        ttsToggleBtn?.text = if (controller.ttsEnabled) "语音播报:开" else "语音播报:关"
+        styleChip(ttsToggleBtn, controller.ttsEnabled)
+        calibInfoTv?.text = "已绑定自定义牌面模板：${controller.calibratedCount()} / 34 张（本地持久化保存）"
+    }
+
+    private fun makeCard(borderColor: Int = Color.argb(95, 86, 128, 176)): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(Color.rgb(13, 22, 36), borderColor, 14f)
+            val pad = (14f * dp).toInt()
+            setPadding(pad, (12f * dp).toInt(), pad, (12f * dp).toInt())
+        }
+
+    private fun makeSectionTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        typeface = Typeface.DEFAULT_BOLD
+        setPadding(0, 0, 0, (8f * dp).toInt())
+    }
+
+    private fun makeSubLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(Color.rgb(168, 192, 218))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        setPadding(0, (8f * dp).toInt(), 0, (4f * dp).toInt())
+    }
+
+    private fun makePermissionRow(
+        title: String,
+        desc: String,
+        btnLabel: String,
+        onClick: () -> Unit,
+    ): Pair<LinearLayout, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (6f * dp).toInt(), 0, (6f * dp).toInt())
+        }
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        info.addView(TextView(this).apply {
+            text = title
+            setTextColor(Color.rgb(230, 240, 252))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        info.addView(TextView(this).apply {
+            text = desc
+            setTextColor(Color.rgb(142, 166, 192))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        })
+        val status = TextView(this).apply {
+            text = "○ 未开启"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, (2f * dp).toInt(), 0, 0)
+        }
+        info.addView(status)
+
+        val btn = TextView(this).apply {
+            text = btnLabel
+            setTextColor(Color.rgb(0, 240, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundBg(Color.rgb(18, 40, 62), Color.rgb(0, 240, 255), 8f)
+            setPadding((12f * dp).toInt(), (7f * dp).toInt(), (12f * dp).toInt(), (7f * dp).toInt())
+            setOnClickListener { onClick() }
+        }
+        row.addView(info)
+        row.addView(
+            btn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = (8f * dp).toInt()
+            },
+        )
+        return row to status
+    }
+
+    private fun makeSelectChip(label: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding((11f * dp).toInt(), (6f * dp).toInt(), (11f * dp).toInt(), (6f * dp).toInt())
+            setOnClickListener { onClick() }
+        }
+
+    private fun styleChip(chip: TextView?, active: Boolean) {
+        chip ?: return
+        chip.setTextColor(if (active) Color.rgb(8, 20, 34) else Color.rgb(210, 226, 244))
+        chip.background = roundBg(
+            if (active) Color.rgb(0, 240, 255) else Color.rgb(22, 34, 54),
+            if (active) Color.rgb(120, 252, 255) else Color.argb(120, 86, 128, 176),
+            8f,
+        )
+    }
+
+    private fun roundBg(fill: Int, stroke: Int, radiusDp: Float): GradientDrawable = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = radiusDp * dp
+        setStroke((1f * dp).toInt(), stroke)
+    }
+
+    private fun lpCard(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = (12f * dp).toInt()
+        }
+
+    private fun lpChip(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = (6f * dp).toInt()
+        }
+
+    /**
+     * 横屏仿真腾讯欢乐麻将 14 张手牌视图（无第二台手机亦可直接验证悬浮识别、外框对齐与自动上滑/双击出牌）。
+     */
+    private class SandboxMahjongHandView(
+        context: Context,
+        private val onDiscardTile: (Int) -> Unit,
+    ) : View(context) {
+        private val dp = context.resources.displayMetrics.density
+        private val hand = ArrayList<Int>(14)
+        private val tileRects = ArrayList<RectF>(14)
+        private var drawCursor = 0
+        private var selectedIdx = -1
+        private var downIdx = -1
+        private var downY = 0f
+
+        private val ivoryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(236, 233, 226) }
+        private val bevelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(25, 108, 52) }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.4f * dp
+            color = Color.rgb(165, 162, 152)
+        }
+        private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            textAlign = Paint.Align.LEFT
+        }
+        private val textBounds = Rect()
+        private val feltPaint = Paint().apply { color = Color.rgb(12, 92, 86) }
+
+        init {
+            loadPreset(0)
+        }
+
+        fun loadPreset(idx: Int) {
+            hand.clear()
+            hand.addAll(PRESETS[idx % PRESETS.size].toList())
+            selectedIdx = -1
+            invalidate()
+        }
+
+        private fun layoutRects() {
+            tileRects.clear()
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f || hand.isEmpty()) return
+
+            val tileH = (h * 0.44f).coerceIn(72f * dp, 138f * dp)
+            val tileW = tileH * 0.74f
+            val gap = (tileW * 0.03f).coerceAtLeast(1.5f)
+            val drawGap = if (hand.size >= 2 && hand.size % 3 == 2) tileW * 0.28f else 0f
+            val totalW = hand.size * tileW + (hand.size - 1) * gap + drawGap
+            val startX = (w - totalW) * 0.5f
+            val topY = h - tileH - (10f * dp)
+
+            var cx = startX
+            for (i in hand.indices) {
+                if (i == hand.size - 1 && drawGap > 0f) cx += drawGap
+                val lift = if (i == selectedIdx) tileH * 0.14f else 0f
+                tileRects.add(RectF(cx, topY - lift, cx + tileW, topY + tileH - lift))
+                cx += tileW + gap
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), feltPaint)
+            layoutRects()
+            for (i in hand.indices) {
+                val r = tileRects[i]
+                // 绿色顶部 3D 牌背沿 + 象牙白牌面（与真实腾讯欢乐麻将一致，供分割器精准切缝）
+                canvas.drawRoundRect(r.left, r.top - 5f * dp, r.right, r.top + 8f * dp, 4f * dp, 4f * dp, bevelPaint)
+                canvas.drawRoundRect(r, 4f * dp, 4f * dp, ivoryPaint)
+                canvas.drawRoundRect(r, 4f * dp, 4f * dp, borderPaint)
+                drawTileFace(canvas, hand[i], r)
+            }
+        }
+
+        private fun drawTileFace(canvas: Canvas, tileIdx: Int, r: RectF) {
+            val padX = r.width() * 0.11f
+            val padY = r.height() * 0.10f
+            val innerL = r.left + padX
+            val innerT = r.top + padY
+            val innerW = r.width() - padX * 2f
+            val innerH = r.height() - padY * 2f
+            val cx = innerL + innerW * 0.5f
+            val cy = innerT + innerH * 0.5f
+
+            when (tileIdx) {
+                in 0..8 -> {
+                    val nums = arrayOf("一", "二", "三", "四", "伍", "六", "七", "八", "九")
+                    drawCenteredGlyph(canvas, nums[tileIdx], cx, innerT + innerH * 0.25f, innerH * 0.43f, COL_INK)
+                    drawCenteredGlyph(canvas, "萬", cx, innerT + innerH * 0.72f, innerH * 0.46f, COL_RED)
+                }
+                in 9..17 -> drawTongFace(canvas, tileIdx - 8, innerL, innerT, innerW, innerH)
+                in 18..26 -> drawTiaoFace(canvas, tileIdx - 17, innerL, innerT, innerW, innerH)
+                27 -> drawCenteredGlyph(canvas, "東", cx, cy, innerH * 0.66f, COL_INK)
+                28 -> drawCenteredGlyph(canvas, "南", cx, cy, innerH * 0.66f, COL_INK)
+                29 -> drawCenteredGlyph(canvas, "西", cx, cy, innerH * 0.66f, COL_INK)
+                30 -> drawCenteredGlyph(canvas, "北", cx, cy, innerH * 0.66f, COL_INK)
+                31 -> drawCenteredGlyph(canvas, "中", cx, cy, innerH * 0.66f, COL_RED)
+                32 -> drawCenteredGlyph(canvas, "發", cx, cy, innerH * 0.66f, COL_GREEN)
+                33 -> {
+                    val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        style = Paint.Style.STROKE
+                        strokeWidth = 2f * dp
+                        color = COL_INK
+                    }
+                    canvas.drawRect(innerL + innerW * 0.08f, innerT + innerH * 0.08f, innerL + innerW * 0.92f, innerT + innerH * 0.92f, bp)
+                    canvas.drawRect(innerL + innerW * 0.18f, innerT + innerH * 0.18f, innerL + innerW * 0.82f, innerT + innerH * 0.82f, bp)
+                }
+            }
+        }
+
+        private fun drawCenteredGlyph(canvas: Canvas, glyph: String, cx: Float, cy: Float, size: Float, color: Int) {
+            inkPaint.color = color
+            inkPaint.textSize = size
+            inkPaint.getTextBounds(glyph, 0, glyph.length, textBounds)
+            val gx = cx - textBounds.width() * 0.5f - textBounds.left
+            val gy = cy + textBounds.height() * 0.5f - textBounds.bottom
+            canvas.drawText(glyph, gx, gy, inkPaint)
+        }
+
+        private fun drawRing(canvas: Canvas, cx: Float, cy: Float, radius: Float, color: Int) {
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+            canvas.drawCircle(cx, cy, radius, p)
+            p.color = Color.rgb(236, 233, 226)
+            canvas.drawCircle(cx, cy, radius * 0.48f, p)
+            p.color = color
+            canvas.drawCircle(cx, cy, radius * 0.28f, p)
+        }
+
+        private fun drawTongFace(canvas: Canvas, rank: Int, l: Float, t: Float, w: Float, h: Float) {
+            fun px(fx: Float) = l + w * fx
+            fun py(fy: Float) = t + h * fy
+            when (rank) {
+                1 -> {
+                    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                    p.color = COL_DGREEN; canvas.drawCircle(px(0.5f), py(0.5f), w * 0.36f, p)
+                    p.color = Color.rgb(236, 233, 226); canvas.drawCircle(px(0.5f), py(0.5f), w * 0.23f, p)
+                    p.color = COL_RED; canvas.drawCircle(px(0.5f), py(0.5f), w * 0.17f, p)
+                    p.color = COL_DGREEN; canvas.drawCircle(px(0.5f), py(0.5f), w * 0.06f, p)
+                }
+                2 -> { drawRing(canvas, px(0.5f), py(0.25f), w * 0.20f, COL_DGREEN); drawRing(canvas, px(0.5f), py(0.74f), w * 0.20f, COL_DGREEN) }
+                3 -> { drawRing(canvas, px(0.26f), py(0.20f), w * 0.16f, COL_DGREEN); drawRing(canvas, px(0.5f), py(0.5f), w * 0.16f, COL_RED); drawRing(canvas, px(0.74f), py(0.80f), w * 0.16f, COL_DGREEN) }
+                4 -> { for (fx in floatArrayOf(0.29f, 0.71f)) for (fy in floatArrayOf(0.25f, 0.74f)) drawRing(canvas, px(fx), py(fy), w * 0.16f, COL_DGREEN) }
+                5 -> { for (fx in floatArrayOf(0.28f, 0.72f)) for (fy in floatArrayOf(0.20f, 0.80f)) drawRing(canvas, px(fx), py(fy), w * 0.15f, COL_DGREEN); drawRing(canvas, px(0.5f), py(0.5f), w * 0.15f, COL_RED) }
+                6 -> { for (fx in floatArrayOf(0.34f, 0.66f)) { drawRing(canvas, px(fx), py(0.20f), w * 0.145f, COL_DGREEN); drawRing(canvas, px(fx), py(0.53f), w * 0.145f, COL_RED); drawRing(canvas, px(fx), py(0.80f), w * 0.145f, COL_RED) } }
+                7 -> { drawRing(canvas, px(0.24f), py(0.18f), w * 0.12f, COL_DGREEN); drawRing(canvas, px(0.50f), py(0.26f), w * 0.12f, COL_DGREEN); drawRing(canvas, px(0.76f), py(0.34f), w * 0.12f, COL_DGREEN); for (fx in floatArrayOf(0.30f, 0.70f)) for (fy in floatArrayOf(0.58f, 0.82f)) drawRing(canvas, px(fx), py(fy), w * 0.125f, COL_RED) }
+                8 -> { for (fx in floatArrayOf(0.30f, 0.70f)) for (fy in floatArrayOf(0.14f, 0.38f, 0.62f, 0.86f)) drawRing(canvas, px(fx), py(fy), w * 0.125f, COL_DGREEN) }
+                else -> { val cols = intArrayOf(COL_INK, COL_RED, COL_DGREEN); for ((ri, fy) in floatArrayOf(0.20f, 0.50f, 0.80f).withIndex()) for (fx in floatArrayOf(0.22f, 0.50f, 0.78f)) drawRing(canvas, px(fx), py(fy), w * 0.12f, cols[ri]) }
+            }
+        }
+
+        private fun drawTiaoFace(canvas: Canvas, rank: Int, l: Float, t: Float, w: Float, h: Float) {
+            val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            fun stick(fx: Float, fy0: Float, fy1: Float, color: Int) {
+                p.color = color
+                val sw = w * 0.13f
+                canvas.drawRoundRect(l + w * fx - sw * 0.5f, t + h * fy0, l + w * fx + sw * 0.5f, t + h * fy1, sw * 0.4f, sw * 0.4f, p)
+            }
+            when (rank) {
+                1 -> { p.color = COL_GREEN; canvas.drawCircle(l + w * 0.5f, t + h * 0.42f, w * 0.24f, p); p.color = COL_RED; canvas.drawCircle(l + w * 0.5f, t + h * 0.26f, w * 0.11f, p); stick(0.5f, 0.55f, 0.86f, COL_GREEN) }
+                2 -> { stick(0.5f, 0.12f, 0.44f, COL_DGREEN); stick(0.5f, 0.56f, 0.88f, COL_DGREEN) }
+                3 -> { stick(0.5f, 0.12f, 0.44f, COL_DGREEN); stick(0.26f, 0.56f, 0.88f, COL_DGREEN); stick(0.74f, 0.56f, 0.88f, COL_DGREEN) }
+                4 -> { for (fx in floatArrayOf(0.26f, 0.74f)) { stick(fx, 0.12f, 0.44f, COL_DGREEN); stick(fx, 0.56f, 0.88f, COL_DGREEN) } }
+                5 -> { for (fx in floatArrayOf(0.26f, 0.74f)) { stick(fx, 0.12f, 0.44f, COL_DGREEN); stick(fx, 0.56f, 0.88f, COL_DGREEN) }; stick(0.5f, 0.34f, 0.66f, COL_RED) }
+                6 -> { for (fx in floatArrayOf(0.25f, 0.50f, 0.75f)) { stick(fx, 0.12f, 0.44f, COL_DGREEN); stick(fx, 0.56f, 0.88f, COL_DGREEN) } }
+                7 -> { stick(0.5f, 0.08f, 0.32f, COL_RED); for (fx in floatArrayOf(0.25f, 0.50f, 0.75f)) { stick(fx, 0.38f, 0.60f, COL_DGREEN); stick(fx, 0.66f, 0.88f, COL_DGREEN) } }
+                8 -> { for (fx in floatArrayOf(0.24f, 0.76f)) { stick(fx, 0.14f, 0.45f, COL_DGREEN); stick(fx, 0.56f, 0.86f, COL_DGREEN) }; stick(0.42f, 0.24f, 0.42f, COL_DGREEN); stick(0.58f, 0.24f, 0.42f, COL_DGREEN); stick(0.42f, 0.58f, 0.76f, COL_DGREEN); stick(0.58f, 0.58f, 0.76f, COL_DGREEN) }
+                else -> { for (fx in floatArrayOf(0.22f, 0.50f, 0.78f)) { val c = if (fx == 0.50f) COL_RED else COL_DGREEN; stick(fx, 0.08f, 0.31f, c); stick(fx, 0.37f, 0.61f, c); stick(fx, 0.67f, 0.90f, c) } }
+            }
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downIdx = hitIndex(event.x, event.y)
+                    downY = event.y
+                    return downIdx >= 0
+                }
+                MotionEvent.ACTION_UP -> {
+                    val idx = downIdx
+                    downIdx = -1
+                    if (idx !in hand.indices) return false
+                    val dy = downY - event.y
+                    if (dy >= max(36f * dp, height * 0.12f)) {
+                        // 上滑直接出牌并自动补摸新牌
+                        discardAt(idx)
+                    } else if (abs(dy) < 18f * dp) {
+                        if (selectedIdx == idx) {
+                            discardAt(idx)
+                        } else {
+                            selectedIdx = idx
+                            invalidate()
+                        }
+                    }
+                    return true
+                }
+                else -> return false
+            }
+        }
+
+        private fun hitIndex(x: Float, y: Float): Int {
+            for (i in tileRects.indices) {
+                if (tileRects[i].contains(x, y)) return i
+            }
+            return -1
+        }
+
+        private fun discardAt(idx: Int) {
+            val discarded = hand.removeAt(idx)
+            selectedIdx = -1
+            val drawTile = DRAW_POOL[drawCursor % DRAW_POOL.size]
+            drawCursor++
+            hand.add(drawTile)
+            invalidate()
+            onDiscardTile(discarded)
+        }
+
+        companion object {
+            private const val COL_INK = 0xFF1F2329.toInt()
+            private const val COL_DGREEN = 0xFF195E2C.toInt()
+            private const val COL_GREEN = 0xFF1A7D38.toInt()
+            private const val COL_RED = 0xFFB81A24.toInt()
+
+            val PRESETS = arrayOf(
+                intArrayOf(7, 19, 20, 23, 26, 10, 10, 12, 12, 13, 13, 14, 28, 1),
+                intArrayOf(4, 20, 26, 9, 9, 13, 14, 17, 27, 28, 29, 30, 31, 31),
+                intArrayOf(33, 33, 33, 3, 3, 20, 20, 24, 24, 10, 11, 11, 12, 12),
+                intArrayOf(0, 1, 2, 6, 7, 8, 12, 13, 19, 20, 21, 23, 24, 25),
+            )
+            private val DRAW_POOL = intArrayOf(2, 5, 11, 14, 21, 22, 24, 3, 10, 13, 25, 4, 12, 20)
+        }
     }
 }

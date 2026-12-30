@@ -577,6 +577,9 @@ class MahjongTileClassifier(
             addRenderedCharTemplate(r, numerals[r], "萬", COL_INK, COL_RED)
             addRenderedCharTemplate(r, numerals[r], "万", COL_INK, COL_RED)
         }
+        // 腾讯欢乐麻将 5 万常写作繁体大写「伍萬」
+        addRenderedCharTemplate(4, "伍", "萬", COL_INK, COL_RED)
+        addRenderedCharTemplate(4, "伍", "万", COL_INK, COL_RED)
         for (r in 1..9) {
             extractDescriptor(renderTongTile(r), isBgr = false)?.let { canonicalTemplates[8 + r].add(it) }
         }
@@ -616,28 +619,61 @@ class MahjongTileClassifier(
     }
 
     private fun addRenderedCharTemplate(tileIdx: Int, topGlyph: String, botGlyph: String, topColor: Int, botColor: Int) {
-        val rgb = glyphRenderer?.invoke(topGlyph, botGlyph, topColor, botColor)
-            ?: renderWanViaAndroidCanvas(topGlyph, botGlyph, topColor, botColor)
-            ?: renderFallbackWan(tileIdx % 9, topColor, botColor)
-        extractDescriptor(rgb, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+        val injected = glyphRenderer?.invoke(topGlyph, botGlyph, topColor, botColor)
+        if (injected != null) {
+            extractDescriptor(injected, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+            return
+        }
+        val serif = renderWanViaAndroidCanvas(topGlyph, botGlyph, topColor, botColor, useSans = false)
+        val sans = renderWanViaAndroidCanvas(topGlyph, botGlyph, topColor, botColor, useSans = true)
+        if (serif != null) {
+            extractDescriptor(serif, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+        }
+        if (sans != null) {
+            extractDescriptor(sans, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+        }
+        if (serif == null && sans == null) {
+            extractDescriptor(renderFallbackWan(tileIdx % 9, topColor, botColor), isBgr = false)
+                ?.let { canonicalTemplates[tileIdx].add(it) }
+        }
     }
 
     private fun addSingleCharTemplate(tileIdx: Int, glyph: String, color: Int) {
-        val rgb = glyphRenderer?.invoke(glyph, null, color, color)
-            ?: renderSingleViaAndroidCanvas(glyph, color)
-            ?: renderFallbackHonor(tileIdx, color)
-        extractDescriptor(rgb, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+        val injected = glyphRenderer?.invoke(glyph, null, color, color)
+        if (injected != null) {
+            extractDescriptor(injected, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+            return
+        }
+        val serif = renderSingleViaAndroidCanvas(glyph, color, useSans = false)
+        val sans = renderSingleViaAndroidCanvas(glyph, color, useSans = true)
+        if (serif != null) {
+            extractDescriptor(serif, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+        }
+        if (sans != null) {
+            extractDescriptor(sans, isBgr = false)?.let { canonicalTemplates[tileIdx].add(it) }
+        }
+        if (serif == null && sans == null) {
+            extractDescriptor(renderFallbackHonor(tileIdx, color), isBgr = false)
+                ?.let { canonicalTemplates[tileIdx].add(it) }
+        }
     }
 
-    private fun renderWanViaAndroidCanvas(topGlyph: String, botGlyph: String, topColor: Int, botColor: Int): ByteArray? =
+    private fun renderWanViaAndroidCanvas(
+        topGlyph: String,
+        botGlyph: String,
+        topColor: Int,
+        botColor: Int,
+        useSans: Boolean = false,
+    ): ByteArray? =
         runCatching {
             val bmp = Bitmap.createBitmap(CANVAS_W, CANVAS_H, Bitmap.Config.ARGB_8888)
             if (bmp.width != CANVAS_W || bmp.height != CANVAS_H) return null
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.rgb(COL_BG_R, COL_BG_G, COL_BG_B))
+            val baseTypeface = if (useSans) Typeface.SANS_SERIF else Typeface.SERIF
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 textAlign = Paint.Align.LEFT
-                typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+                typeface = Typeface.create(baseTypeface, Typeface.BOLD)
             }
             val bounds = Rect()
             paint.color = topColor
@@ -666,17 +702,22 @@ class MahjongTileClassifier(
             downsampleBitmapTo24x32(bmp)
         }.getOrNull()
 
-    private fun renderSingleViaAndroidCanvas(glyph: String, color: Int): ByteArray? =
+    private fun renderSingleViaAndroidCanvas(
+        glyph: String,
+        color: Int,
+        useSans: Boolean = false,
+    ): ByteArray? =
         runCatching {
             val bmp = Bitmap.createBitmap(CANVAS_W, CANVAS_H, Bitmap.Config.ARGB_8888)
             if (bmp.width != CANVAS_W || bmp.height != CANVAS_H) return null
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.rgb(COL_BG_R, COL_BG_G, COL_BG_B))
+            val baseTypeface = if (useSans) Typeface.SANS_SERIF else Typeface.SERIF
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.color = color
                 textSize = 58f
                 textAlign = Paint.Align.LEFT
-                typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+                typeface = Typeface.create(baseTypeface, Typeface.BOLD)
             }
             val bounds = Rect()
             paint.getTextBounds(glyph, 0, glyph.length, bounds)
@@ -1060,6 +1101,88 @@ class MahjongTileClassifier(
             return if (out.size > maxTiles) out.subList(0, maxTiles).toList() else out
         }
 
+        /**
+         * 纯 Kotlin 四家牌河检测器（无 OpenCV 依赖）：
+         * 在中央牌河 ROI x ∈ [0.22W, 0.78W]、y ∈ [0.18H, handRowTopY - 0.03H] 内
+         * 以 2px 步长执行低饱和象牙白连通域 BFS，过滤合规牌面宽高后做横向黏连拆分。
+         */
+        fun detectRiverBoxesFromRgb(
+            rgb: ByteArray,
+            width: Int,
+            height: Int,
+            handRowTopY: Int,
+            isBgr: Boolean = false,
+            maxTiles: Int = 44,
+        ): List<TileBox> {
+            val rx0 = (width * 0.22f).toInt().coerceIn(0, width - 1)
+            val rx1 = (width * 0.78f).toInt().coerceIn(rx0 + 1, width)
+            val ry0 = (height * 0.18f).toInt().coerceIn(0, height - 1)
+            val ry1 = (handRowTopY - (height * 0.03f).toInt()).coerceIn(ry0 + 1, height)
+            val gw = (rx1 - rx0 + 1) / 2
+            val gh = (ry1 - ry0 + 1) / 2
+            if (gw <= 4 || gh <= 4) return emptyList()
+
+            val mask = BooleanArray(gw * gh)
+            for (gy in 0 until gh) {
+                val y = ry0 + gy * 2
+                val rowOff = gy * gw
+                val imgRow = y * width
+                for (gx in 0 until gw) {
+                    val x = rx0 + gx * 2
+                    val o = (imgRow + x) * 3
+                    if (o + 2 >= rgb.size) continue
+                    val c0 = rgb[o].toInt() and 0xFF
+                    val c1 = rgb[o + 1].toInt() and 0xFF
+                    val c2 = rgb[o + 2].toInt() and 0xFF
+                    val r = if (isBgr) c2 else c0
+                    val g = c1
+                    val b = if (isBgr) c0 else c2
+                    val mn = min(r, min(g, b))
+                    val mx = max(r, max(g, b))
+                    if (mn >= 115 && (mx - mn) <= 62) {
+                        mask[rowOff + gx] = true
+                    }
+                }
+            }
+
+            val visited = BooleanArray(gw * gh)
+            val queue = IntArray(gw * gh)
+            val minH = height * 0.045f
+            val maxH = height * 0.135f
+            val minW = width * 0.022f
+            val raw = ArrayList<TileBox>(32)
+
+            for (start in mask.indices) {
+                if (!mask[start] || visited[start]) continue
+                visited[start] = true
+                var head = 0
+                var tail = 0
+                queue[tail++] = start
+                var bx0 = start % gw; var bx1 = bx0
+                var by0 = start / gw; var by1 = by0
+                while (head < tail) {
+                    val cur = queue[head++]
+                    val cx = cur % gw
+                    val cy = cur / gw
+                    if (cx < bx0) bx0 = cx
+                    if (cx > bx1) bx1 = cx
+                    if (cy < by0) by0 = cy
+                    if (cy > by1) by1 = cy
+                    if (cx > 0 && mask[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; queue[tail++] = cur - 1 }
+                    if (cx + 1 < gw && mask[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; queue[tail++] = cur + 1 }
+                    if (cy > 0 && mask[cur - gw] && !visited[cur - gw]) { visited[cur - gw] = true; queue[tail++] = cur - gw }
+                    if (cy + 1 < gh && mask[cur + gw] && !visited[cur + gw]) { visited[cur + gw] = true; queue[tail++] = cur + gw }
+                }
+                val bw = (bx1 - bx0 + 1) * 2f
+                val bh = (by1 - by0 + 1) * 2f
+                if (bh in minH..maxH && bw >= minW && tail >= 24) {
+                    raw.add(TileBox(rx0 + bx0 * 2f, ry0 + by0 * 2f, bw, bh))
+                }
+            }
+            if (raw.isEmpty()) return emptyList()
+            return subdivideTileRow(raw, maxTiles = maxTiles)
+        }
+
         // ====== 真实腾讯欢乐麻将风格几何模板绘制器 ======
 
         fun makeCanvasRgb(bgR: Int = COL_BG_R, bgG: Int = COL_BG_G, bgB: Int = COL_BG_B): ByteArray {
@@ -1148,12 +1271,12 @@ class MahjongTileClassifier(
                     drawConcentricRing(buf, 17.5f, 25.5f, 3.4f, COL_DGREEN)
                 }
                 6 -> {
-                    drawConcentricRing(buf, 7f, 6f, 3.4f, COL_DGREEN)
-                    drawConcentricRing(buf, 17f, 6f, 3.4f, COL_DGREEN)
-                    drawConcentricRing(buf, 7f, 17f, 3.5f, COL_RED)
-                    drawConcentricRing(buf, 17f, 17f, 3.5f, COL_RED)
-                    drawConcentricRing(buf, 7f, 26f, 3.5f, COL_RED)
-                    drawConcentricRing(buf, 17f, 26f, 3.5f, COL_RED)
+                    drawConcentricRing(buf, 8.2f, 6.5f, 3.4f, COL_DGREEN)
+                    drawConcentricRing(buf, 15.8f, 6.5f, 3.4f, COL_DGREEN)
+                    drawConcentricRing(buf, 8.2f, 17f, 3.5f, COL_RED)
+                    drawConcentricRing(buf, 15.8f, 17f, 3.5f, COL_RED)
+                    drawConcentricRing(buf, 8.2f, 25.5f, 3.5f, COL_RED)
+                    drawConcentricRing(buf, 15.8f, 25.5f, 3.5f, COL_RED)
                 }
                 7 -> {
                     drawConcentricRing(buf, 5.5f, 5.5f, 2.7f, COL_DGREEN)
